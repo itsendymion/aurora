@@ -96,6 +96,27 @@ extern "C" {
  */
 #define GX_AURORA_DRAW_INDEXED 0x0041
 
+/**
+ * Frame replay (aurora_replay_view, include/aurora/gfx.h): the game's camera from here on.
+ * Followed by a u8, 1 when twelve f32 of a 3x4 row-major world-to-view matrix follow, 0 for
+ * none. Changes nothing drawn; only the replay reads it.
+ */
+#define GX_AURORA_REPLAY_VIEW 0x0050
+
+/**
+ * Frame replay (aurora_replay_task): the task whose draws follow. Followed by a u64 id (0 none).
+ * Changes nothing drawn; only the replay reads it.
+ */
+#define GX_AURORA_REPLAY_TASK 0x0051
+
+/**
+ * The draws that follow are (1) or are not (0) the scene's backdrop: a sky or cloud layer
+ * drawn round the camera. Followed by a u8. With the normal target on, a backdrop draw
+ * writes normal alpha 2/3, so a post pass reading resolved normals (an outline pass) can
+ * leave it alone. Changes nothing drawn; the state starts at 0.
+ */
+#define GX_AURORA_SET_BACKDROP_HINT 0x0052
+
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
 
@@ -152,6 +173,13 @@ void GXSetViewportRender(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz)
  * Overrides the automatically scaled values set by the logical GXSetScissor.
  */
 void GXSetScissorRender(u32 left, u32 top, u32 wd, u32 ht);
+
+/**
+ * Marks the draws that follow as the scene's backdrop (GX_AURORA_SET_BACKDROP_HINT): with the
+ * normal target on they write normal alpha 2/3. Goes through the FIFO, so display lists and
+ * replayed frames carry it. Off until called.
+ */
+void GXSetBackdropHint(u8 backdrop);
 
 void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32 mBackScale, f32 mClamp);
 

@@ -154,7 +154,10 @@ struct ResolvedTargets {
   // single-sample R32Float depth snapshot; null if not requested
   wgpu::Texture depthTexture;
   wgpu::TextureView depth;
-  // RGB10A2Unorm snapshot; null when not requested or unavailable
+  // RGB10A2Unorm snapshot; null when not requested or unavailable. RGB is the view-space
+  // normal * 0.5 + 0.5, scaled by how much of the pixel the draw's fog left showing
+  // (1 - fog; a draw without a normal writes (that, 0, 0)); alpha 1 for a normal, 1/3 for
+  // a cutout hint, 2/3 for a backdrop (GXSetBackdropHint), 0 for none.
   wgpu::Texture normalTexture;
   wgpu::TextureView normal;
   wgpu::TextureFormat colorFormat = wgpu::TextureFormat::Undefined;
@@ -187,6 +190,40 @@ bool create_pass(uint32_t width, uint32_t height);
 
 /// True while an offscreen pass (create_pass or GXCreateFrameBuffer) is open.
 bool is_offscreen() noexcept;
+
+/// Toon lighting: lit color channels are lit per pixel, each light's diffuse term falls
+/// into three bands and specular highlights get hard edges. Off by default (the console
+/// lights per vertex). Takes effect for draws recorded after the call; pipelines key on it.
+void set_toon_lighting(bool enabled) noexcept;
+
+/// Cutout hints: draws with an alpha test (leaf cards, grass, fences) write alpha 1/3 to
+/// the normal target instead of 1 (with a normal) or 0 (without), so a post pass reading
+/// resolved normals can tell cut-out texture edges from geometry edges. Off by default.
+void set_cutout_hints(bool enabled) noexcept;
+
+/// Bump mapping from texture detail: opaque, depth-writing perspective draws take a height
+/// from their base texture's luminance (bright is raised), perturb the surface normal
+/// with its slope, and shade the TEV result by how the bumped normal faces a fixed
+/// view-space light (upper left, in front) compared with the flat one. The console never
+/// had it. Off by default; with it off the generated shaders are unchanged.
+struct BumpMapping {
+  bool enabled = false;
+  /// Slope per texel for a full black-to-white step (how deep the relief reads).
+  float depth = 5.0f;
+  /// How much the shading moves the colour: colour x (1 + shade x (N_bump.L - N.L)).
+  float shade = 1.2f;
+  /// Strength of a white highlight where the bumped normal mirrors the light at the eye,
+  /// on steep relief only (rivets, edges, fittings), so gentle grain doesn't turn chalky.
+  float shine = 0.0f;
+};
+/// Takes effect for draws recorded after the call; pipelines key on whether a draw is bumped.
+void set_bump_mapping(const BumpMapping& settings) noexcept;
+
+/// Debug trace of orthographic (2D) draws: appends one tab-separated line per distinct
+/// texture and screen rectangle (640x480 space) to the file at path, with the texture's
+/// replacement-pack name. nullptr or "" turns it off (the default); when off it costs one
+/// branch per draw.
+void set_trace_2d(const char* path) noexcept;
 
 /// Increments on aurora_end_frame.
 uint32_t current_frame() noexcept;

@@ -4,6 +4,7 @@
 #include "../gfx/tex_palette_conv.hpp"
 #include "../gfx/texture_convert.hpp"
 #include "../gfx/texture_replacement.hpp"
+#include "replay.hpp"
 #include "shader_info.hpp"
 
 #include <absl/container/flat_hash_map.h>
@@ -465,7 +466,20 @@ void touch_bound_texture(const GXTexObj_& obj) {
   }
 }
 
+// Releases the slots of a map left mostly empty, since erasing never shrinks one and
+// iteration costs time per slot.
+template <typename Map>
+void shrink_if_sparse(Map& map) {
+  constexpr size_t MinCapacity = 1024;
+  if (map.capacity() > MinCapacity && map.size() * 4 < map.capacity()) {
+    map.rehash(0);
+  }
+}
+
 void sweep_object_caches() {
+  if (s_frameCount % texture::ObjectCacheSweepInterval != 0) {
+    return;
+  }
   const auto expired = [](uint64_t lastUsedFrame) {
     return s_frameCount > lastUsedFrame && s_frameCount - lastUsedFrame > texture::ObjectCacheIdleFrames;
   };
@@ -490,12 +504,15 @@ void sweep_object_caches() {
         ++it;
       }
     }
+    shrink_if_sparse(cache.dynamicPaletteTextures);
     if (expired(cache.lastUsedFrame) && cache.staticTextureUsers.empty() && cache.dynamicPaletteTextures.empty()) {
       s_tlutObjectCaches.erase(cacheIt++);
     } else {
       ++cacheIt;
     }
   }
+  shrink_if_sparse(s_textureObjectCaches);
+  shrink_if_sparse(s_tlutObjectCaches);
 }
 
 bool use_replacement(std::optional<gfx::texture_replacement::ReplacementResult> replacement, gfx::TextureHandle& handle,
@@ -594,6 +611,7 @@ void invalidate_replacement(uint64_t replacementId) noexcept {
 
 gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
   ZoneScoped;
+  replay::note_read(obj.data, texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count()));
 
   if (obj.texObjId != 0) {
     if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
@@ -644,6 +662,8 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
 
 gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GXTlutObj_& tlut) {
   ZoneScoped;
+  replay::note_read(obj.data, texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count()));
+  replay::note_read(tlut.data, tlut_source_size(tlut.numEntries));
 
   if (obj.texObjId != 0) {
     if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {

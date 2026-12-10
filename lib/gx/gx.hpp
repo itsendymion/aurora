@@ -1,5 +1,6 @@
 #pragma once
 #include <dolphin/gx.h>
+#include <aurora/gfx.hpp>
 #include <aurora/math.hpp>
 
 #include "../internal.hpp"
@@ -48,6 +49,12 @@ namespace aurora::gx {
 constexpr bool EnableNormalVisualization = false;
 constexpr bool EnableDebugPrints = false;
 constexpr bool UsePerPixelLighting = false;
+// Toon lighting (aurora::gfx::set_toon_lighting) lights per pixel whatever UsePerPixelLighting says.
+extern bool g_toonLighting;
+// aurora::gfx::set_cutout_hints: alpha-tested draws mark the normal target (alpha 1/3).
+extern bool g_cutoutHints;
+// aurora::gfx::set_bump_mapping: texture-derived relief on opaque perspective draws.
+extern gfx::BumpMapping g_bumpMapping;
 constexpr bool UseReversedZ = true;
 
 constexpr u32 MaxTextures = GX_MAX_TEXMAP;
@@ -81,7 +88,9 @@ struct DrawImmediateData {
   u32 vtxStart = 0;
   u32 currentPnMtx = 0;
   u32 fogRangeBase = 0;
-  u32 _pad = 0;
+  // A float's bits: the share of its colour a replay's crossfade takes from the draw (0, none;
+  // read only by shaders with ShaderConfig::fade).
+  u32 fade = 0;
   std::array<u32, MaxIndexAttr> arrayStart{};
 };
 static_assert(std::has_unique_object_representations_v<DrawImmediateData>);
@@ -300,6 +309,10 @@ struct AttrArray {
   u8 stride;
   bool le = true;
   gfx::Range cachedRange;
+  // A replay pushed this array (at cachedRange) blended, as floats: its type (GX_F32) and
+  // stride then, or 0xFF. Read only while cachedRange is set.
+  u8 replayType = 0xFF;
+  u8 replayStride = 0;
 };
 inline bool operator==(const AttrArray& lhs, const AttrArray& rhs) {
   return lhs.data == rhs.data && lhs.size == rhs.size && lhs.stride == rhs.stride && lhs.le == rhs.le;
@@ -380,6 +393,7 @@ struct GXState {
   bool depthUpdate = true;
   bool colorUpdate = true;
   bool alphaUpdate = true;
+  bool backdropHint = false; // GXSetBackdropHint: normal alpha 2/3
   u8 numChans = 0;
   u8 numIndStages = 0;
   u8 numTevStages = 0;
@@ -494,7 +508,11 @@ struct ShaderConfig {
   u8 vtxStride = 0;
   u8 lineMode : 2 = 0; // 1 = GX_LINES, 2 = GX_LINESTRIP, 3 = GX_POINTS
   u8 fogRangeEnabled : 1 = false;
-  u8 pad1 : 5 = 0;
+  u8 toonLighting : 1 = false; // aurora::gfx::set_toon_lighting: per-pixel lighting in bands
+  u8 cutoutHint : 1 = false;   // aurora::gfx::set_cutout_hints and an alpha test: normal alpha 1/3
+  u8 bumpMap : 1 = false;      // aurora::gfx::set_bump_mapping and a bump source (bump_source_stage)
+  u8 fade : 1 = false;         // replay crossfade on an additive draw: colour scaled by DrawImmediateData::fade
+  u8 backdropHint : 1 = false; // GXSetBackdropHint: normal alpha 2/3
   u8 pad2 = 0;
   std::array<AttrConfig, MaxVtxAttr> attrs;
   std::array<TevSwap, MaxTevSwap> tevSwapTable;
@@ -546,6 +564,10 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
 wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTargetLayout& layout,
                                 DstAlphaMode dstAlphaMode) noexcept;
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept;
+// The TEV stage whose texture is the bump height source: the first stage that samples a
+// texture through a plain 2x4 matrix texgen from a TEX attribute, with no indirect lookup.
+// -1 when there is none.
+int bump_source_stage(const ShaderConfig& config) noexcept;
 
 u8 comp_type_size(GXAttr attr, GXCompType type) noexcept;
 u8 comp_cnt_count(GXAttr attr, GXCompCnt cnt) noexcept;

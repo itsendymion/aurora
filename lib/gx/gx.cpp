@@ -1,6 +1,7 @@
 #include "gx.hpp"
 
 #include "pipeline.hpp"
+#include "replay.hpp"
 #include "texture.hpp"
 #include "../dolphin/vi/vi_internal.hpp"
 #include "../webgpu/gpu.hpp"
@@ -386,6 +387,8 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   config.shaderConfig = {};
   config.shaderConfig.fogType = g_gxState.fog.type;
   config.shaderConfig.fogRangeEnabled = g_gxState.fog.rangeEnabled;
+  config.shaderConfig.toonLighting = g_toonLighting;
+  config.shaderConfig.backdropHint = g_gxState.backdropHint;
   u8 vtxOffset = 0;
   for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
     const auto attr = static_cast<GXAttr>(i);
@@ -414,15 +417,20 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
       break;
     }
     case GX_INDEX8:
-      mapping.stride = g_gxState.arrays[i].stride;
-      mapping.le = g_gxState.arrays[i].le;
-      vtxOffset += nbt3 ? 3 : 1;
+    case GX_INDEX16: {
+      const auto& array = g_gxState.arrays[i];
+      mapping.stride = array.stride;
+      mapping.le = array.le;
+      if (array.replayType != 0xFF && array.cachedRange.size != 0) {
+        // A replay's blended array, pushed as floats (replay::array_bytes).
+        mapping.compType = array.replayType;
+        mapping.stride = array.replayStride;
+        mapping.frac = 0;
+        mapping.le = true;
+      }
+      vtxOffset += type == GX_INDEX8 ? (nbt3 ? 3 : 1) : (nbt3 ? 6 : 2);
       break;
-    case GX_INDEX16:
-      mapping.stride = g_gxState.arrays[i].stride;
-      mapping.le = g_gxState.arrays[i].le;
-      vtxOffset += nbt3 ? 6 : 2;
-      break;
+    }
     default:
       Log.fatal("populate_pipeline_config: Invalid vertex type {}", type);
     }
@@ -462,6 +470,17 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   }
   if (g_gxState.alphaCompare) {
     config.shaderConfig.alphaCompare = g_gxState.alphaCompare;
+    config.shaderConfig.cutoutHint = g_cutoutHints;
+  }
+  if (g_gxState.blendMode == GX_BM_BLEND && g_gxState.blendFacDst == GX_BL_ONE && replay::crossfade_enabled()) {
+    config.shaderConfig.fade = true;
+  }
+  if (g_bumpMapping.enabled && g_gxState.projType == GX_PERSPECTIVE && config.shaderConfig.lineMode == 0 &&
+      g_gxState.depthUpdate && g_gxState.colorUpdate && g_gxState.blendMode != GX_BM_SUBTRACT &&
+      g_gxState.blendMode != GX_BM_LOGIC &&
+      !(g_gxState.blendMode == GX_BM_BLEND && g_gxState.blendFacDst == GX_BL_ONE) &&
+      bump_source_stage(config.shaderConfig) >= 0) {
+    config.shaderConfig.bumpMap = true;
   }
   const auto cullMode = config.shaderConfig.lineMode == 0 ? g_gxState.cullMode : GX_CULL_NONE;
   const auto [polygonOffset, polygonOffsetScale] = polygon_offset_for_cull_mode(cullMode);
@@ -625,4 +644,13 @@ void shutdown() noexcept {
   clear_copy_texture_cache();
   texture::shutdown();
 }
+bool g_toonLighting = false;
+bool g_cutoutHints = false;
+gfx::BumpMapping g_bumpMapping;
 } // namespace aurora::gx
+
+namespace aurora::gfx {
+void set_toon_lighting(bool enabled) noexcept { gx::g_toonLighting = enabled; }
+void set_cutout_hints(bool enabled) noexcept { gx::g_cutoutHints = enabled; }
+void set_bump_mapping(const BumpMapping& settings) noexcept { gx::g_bumpMapping = settings; }
+} // namespace aurora::gfx
