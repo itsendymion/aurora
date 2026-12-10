@@ -26,12 +26,21 @@ static sqlite3_stmt* load_stmt;
 static sqlite3_stmt* store_stmt;
 static bool cache_broken;
 static std::mutex cache_mutex;
+// Keys used since cache_prune last recorded them.
 static std::vector<XXH128_hash_t> cache_keys_used;
+// This launch's number in cache_use: one more than the last launch that recorded any.
+static int64_t cache_launch;
+static bool cache_pruned;
 #if defined(AURORA_CACHE_USE_ZSTD)
 static std::vector<uint8_t> compress_buffer;
 #endif
 
 constexpr int CACHE_SCHEMA = 2;
+// An entry goes once this many launches have passed without using it. One launch doesn't show
+// everything that is still wanted: the render target layout changes with the graphics options,
+// and a launcher may draw with another layout than the game behind it, so pruning whatever a
+// single launch left unused had the two delete each other's pipelines every time.
+constexpr int64_t KeepUnusedLaunches = 30;
 // % of rows pruned to trigger a full VACUUM
 constexpr uint64_t VacuumPrunePercentThreshold = 25;
 
@@ -66,6 +75,18 @@ static bool ensure_schema_up_to_date() {
     return false;
   }
 
+  // Which launch last used each entry. Apart from the cache table, so that recording a use doesn't
+  // rewrite the entry's data, and so that a cache from before it keeps its entries.
+  ret = sqlite::exec(db,
+                     "CREATE TABLE IF NOT EXISTS cache_use ("
+                     "key BLOB PRIMARY KEY NOT NULL, "
+                     "launch INTEGER NOT NULL"
+                     ") WITHOUT ROWID;");
+  if (ret != SQLITE_OK) {
+    Log.error("Failed to create cache use table: {}", sqlite3_errmsg(db));
+    return false;
+  }
+
   bool match = false;
   auto cmd = fmt::format("SELECT * FROM aurora_schema WHERE value = {}", CACHE_SCHEMA);
   ret = sqlite::exec(db, cmd.c_str(), [&match](int, char**, char**) { match = true; }, nullptr);
@@ -75,6 +96,7 @@ static bool ensure_schema_up_to_date() {
   }
 
   if (match) {
+    tx.commit();
     return true;
   }
 
@@ -86,6 +108,7 @@ CREATE TABLE cache (
   size INTEGER NOT NULL,
   compressed INTEGER NOT NULL
 );
+DELETE FROM cache_use;
 DELETE FROM aurora_schema;
 INSERT INTO aurora_schema VALUES ({});)",
       CACHE_SCHEMA);
@@ -159,35 +182,28 @@ static std::optional<uint64_t> select_uint64(const char* sql) {
   return result;
 }
 
-static bool fill_used_key_table(const std::vector<XXH128_hash_t>& usedKeys) {
-  auto ret = sqlite::exec(db,
-                          "CREATE TEMP TABLE IF NOT EXISTS cache_keys_used ("
-                          "key BLOB PRIMARY KEY NOT NULL"
-                          ");"
-                          "DELETE FROM cache_keys_used;");
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to prepare dawn cache prune key table: {}", sqlite3_errmsg(db));
-    return false;
-  }
-
+static bool record_used_keys(const std::vector<XXH128_hash_t>& usedKeys) {
   sqlite3_stmt* stmt = nullptr;
-  ret = sqlite3_prepare_v3(db, "INSERT OR IGNORE INTO cache_keys_used (key) VALUES (?)", -1, 0, &stmt, nullptr);
+  auto ret = sqlite3_prepare_v3(db, "REPLACE INTO cache_use (key, launch) VALUES (?, ?)", -1, 0, &stmt, nullptr);
   if (ret != SQLITE_OK) {
-    Log.error("Failed to prepare dawn cache prune key insert: {}", sqlite3_errmsg(db));
+    Log.error("Failed to prepare dawn cache use insert: {}", sqlite3_errmsg(db));
     return false;
   }
 
   for (const auto& keyHash : usedKeys) {
     ret = sqlite3_bind_blob(stmt, 1, &keyHash, sizeof(keyHash), SQLITE_TRANSIENT);
+    if (ret == SQLITE_OK) {
+      ret = sqlite3_bind_int64(stmt, 2, cache_launch);
+    }
     if (ret != SQLITE_OK) {
-      Log.error("Failed to bind dawn cache prune key: {}", sqlite3_errmsg(db));
+      Log.error("Failed to bind dawn cache use: {}", sqlite3_errmsg(db));
       sqlite3_finalize(stmt);
       return false;
     }
 
     ret = sqlite3_step(stmt);
     if (ret != SQLITE_DONE) {
-      Log.error("Failed to insert dawn cache prune key: {}", sqlite3_errmsg(db));
+      Log.error("Failed to insert dawn cache use: {}", sqlite3_errmsg(db));
       sqlite3_finalize(stmt);
       return false;
     }
@@ -215,7 +231,15 @@ static bool cache_init() {
     return false;
   }
 
-  Log.debug("SQLite cache init succeeded");
+  const auto launch = select_uint64("SELECT IFNULL(MAX(launch), 0) + 1 FROM cache_use");
+  if (!launch) {
+    init_abort();
+    return false;
+  }
+  cache_launch = static_cast<int64_t>(*launch);
+  cache_pruned = false;
+
+  Log.debug("SQLite cache init succeeded (launch {})", cache_launch);
 
   return true;
 }
@@ -360,7 +384,6 @@ void cache_prune() {
     return;
   }
   if (cache_keys_used.empty()) {
-    Log.warn("Skipping Dawn cache prune because no cache keys were used");
     return;
   }
 
@@ -373,7 +396,14 @@ void cache_prune() {
       return;
     }
 
-    if (!fill_used_key_table(cache_keys_used)) {
+    if (!record_used_keys(cache_keys_used)) {
+      return;
+    }
+    cache_keys_used.clear();
+
+    if (cache_pruned) {
+      // Later uses in the same launch are only recorded.
+      tx.commit();
       return;
     }
 
@@ -383,11 +413,14 @@ void cache_prune() {
     }
     totalRows = *totalRowsResult;
 
-    const auto ret = sqlite::exec(db,
-                                  "DELETE FROM cache "
-                                  "WHERE NOT EXISTS ("
-                                  "  SELECT 1 FROM cache_keys_used WHERE cache_keys_used.key = cache.key"
-                                  ")");
+    // An entry nothing has recorded yet (stored by an older build, or by a launch that ended
+    // first) counts from this launch.
+    const auto prune = fmt::format(
+        R"(INSERT OR IGNORE INTO cache_use (key, launch) SELECT key, {0} FROM cache;
+DELETE FROM cache_use WHERE launch < {0} - {1};
+DELETE FROM cache WHERE NOT EXISTS (SELECT 1 FROM cache_use WHERE cache_use.key = cache.key);)",
+        cache_launch, KeepUnusedLaunches);
+    const auto ret = sqlite::exec(db, prune.c_str());
     if (ret != SQLITE_OK) {
       Log.error("Failed to prune dawn cache rows: {}", sqlite3_errmsg(db));
       return;
@@ -395,6 +428,7 @@ void cache_prune() {
     deletedRows = sqlite3_changes64(db);
 
     tx.commit();
+    cache_pruned = true;
   }
 
   if (deletedRows == 0) {

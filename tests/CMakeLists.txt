@@ -183,6 +183,29 @@ if (AURORA_ENABLE_GX)
   aurora_copy_runtime_dlls(texture_replacement_streaming_tests)
   gtest_discover_tests(texture_replacement_streaming_tests)
 
+  add_executable(gpu_cache_tests
+    gpu_cache_test.cpp
+    ../lib/webgpu/gpu_cache.cpp
+    ../lib/io.cpp
+  )
+  target_include_directories(gpu_cache_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(gpu_cache_tests PRIVATE AURORA TARGET_PC)
+  target_link_libraries(gpu_cache_tests PRIVATE
+    gtest
+    gtest_main
+    fmt::fmt
+    sqlite3
+    xxHash::xxhash
+    dawn::dawncpp_headers
+    Tracy::TracyClient
+    ${AURORA_SDL3_TARGET}
+  )
+  aurora_copy_runtime_dlls(gpu_cache_tests)
+  gtest_discover_tests(gpu_cache_tests)
+
   add_executable(render_worker_tests
     render_worker_test.cpp
     thread_test.cpp

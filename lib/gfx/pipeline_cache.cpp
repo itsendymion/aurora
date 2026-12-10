@@ -441,8 +441,10 @@ static std::optional<PendingPipeline> take_pending_pipeline(PipelineRef hash) {
 
 static void notify_pipeline_ready(bool queued, uint32_t pipelineCount) {
   createdPipelines += pipelineCount;
-  if (queued && --queuedPipelines == 0 && g_gpuCachePrunePending.exchange(false, std::memory_order_acq_rel)) {
-    // Prune GPU cache entries after fully loading the pipeline cache.
+  if (queued && --queuedPipelines == 0 && g_gpuCachePrunePending.load(std::memory_order_acquire)) {
+    // Each time the queue empties, record the GPU cache entries used since: the pipelines are
+    // rebuilt when the render target layout changes, so the first time isn't the whole launch.
+    // The first time also prunes the entries that many launches left unused.
     webgpu::cache_prune();
   }
   g_pipelineReadyCv.notify_all();
