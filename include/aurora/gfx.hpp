@@ -219,6 +219,26 @@ struct BumpMapping {
 /// Takes effect for draws recorded after the call; pipelines key on whether a draw is bumped.
 void set_bump_mapping(const BumpMapping& settings) noexcept;
 
+/// The PlayStation look, for perspective (3D) draws: vertices snap to the pixels of a
+/// 240-line screen (the console had no sub-pixel precision, so geometry jitters as it
+/// moves), texture coordinates are interpolated across the screen without perspective
+/// correction (affine mapping: textures swim and bend on large triangles), and textures
+/// are sampled nearest without mipmaps. 2D draws are unchanged. The low resolution and
+/// the dithered 15-bit colour are left to a post pass. Off by default; with it off the
+/// generated shaders are unchanged. Takes effect for draws recorded after the call.
+struct PsxMode {
+  bool enabled = false;
+  bool snap = true;
+  bool affine = true;
+  bool nearest = true;
+  /// Also leave unsnapped the draws with at most two TEV stages. In battle these are the
+  /// spells' stacked layers (Noxus's rings, Driln's discs), which snapped apart; in
+  /// the field and on the world map they are most of the scenery, so the port sets this
+  /// only while a battle runs. Can change every frame.
+  bool simpleDrawsUnsnapped = false;
+};
+void set_psx_mode(const PsxMode& settings) noexcept;
+
 /// Debug trace of orthographic (2D) draws: appends one tab-separated line per distinct
 /// texture and screen rectangle (640x480 space) to the file at path, with the texture's
 /// replacement-pack name. nullptr or "" turns it off (the default); when off it costs one

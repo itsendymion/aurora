@@ -55,6 +55,8 @@ extern bool g_toonLighting;
 extern bool g_cutoutHints;
 // aurora::gfx::set_bump_mapping: texture-derived relief on opaque perspective draws.
 extern gfx::BumpMapping g_bumpMapping;
+// aurora::gfx::set_psx_mode: the PlayStation look for perspective draws.
+extern gfx::PsxMode g_psxMode;
 constexpr bool UseReversedZ = true;
 
 constexpr u32 MaxTextures = GX_MAX_TEXMAP;
@@ -513,7 +515,9 @@ struct ShaderConfig {
   u8 bumpMap : 1 = false;      // aurora::gfx::set_bump_mapping and a bump source (bump_source_stage)
   u8 fade : 1 = false;         // replay crossfade on an additive draw: colour scaled by DrawImmediateData::fade
   u8 backdropHint : 1 = false; // GXSetBackdropHint: normal alpha 2/3
-  u8 pad2 = 0;
+  u8 psxSnap : 1 = false;   // aurora::gfx::set_psx_mode: vertices snapped to a 240-line grid
+  u8 psxAffine : 1 = false; // aurora::gfx::set_psx_mode: texture coordinates without perspective correction
+  u8 pad2 : 6 = 0;
   std::array<AttrConfig, MaxVtxAttr> attrs;
   std::array<TevSwap, MaxTevSwap> tevSwapTable;
   std::array<TevStage, MaxTevStages> tevStages;

@@ -912,6 +912,11 @@ void xf_load_projection(const u8* data) noexcept {
     // Bump mapping applies to perspective draws only, so the projection type is pipeline state.
     g_gxState.dirty |= DirtyPipeline;
   }
+  if (g_psxMode.enabled && g_gxState.projType != static_cast<GXProjectionType>(projType)) {
+    // The PlayStation look applies to perspective draws only: shaders and samplers follow
+    // the projection type.
+    g_gxState.dirty |= DirtyPipeline | DirtyTextures;
+  }
   g_gxState.projType = static_cast<GXProjectionType>(projType);
   auto& proj = g_gxState.proj;
   proj = {};

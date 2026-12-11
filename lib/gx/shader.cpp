@@ -12,6 +12,7 @@
 #include <absl/container/flat_hash_set.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdlib>
 #include <mutex>
 #include <set>
 #include <string_view>
@@ -1084,6 +1085,17 @@ int bump_source_stage(const ShaderConfig& config) noexcept {
   return -1;
 }
 
+// aurora::gfx::set_psx_mode: how far (in texture repeats) an affine texture coordinate may
+// stray from the perspective-correct one. AURORA_PSX_AFFINE_LIMIT overrides it, for tuning.
+static std::string psx_affine_limit() noexcept {
+  static const std::string limit = [] {
+    const char* env = std::getenv("AURORA_PSX_AFFINE_LIMIT");
+    const float value = env != nullptr && *env != '\0' ? static_cast<float>(std::atof(env)) : 0.05f;
+    return fmt::format("{:.4f}", value < 0.f ? 0.f : value);
+  }();
+  return limit;
+}
+
 std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode,
                                 uint32_t normalAttachment) noexcept {
   ZoneScoped;
@@ -1250,6 +1262,18 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
         "\n    let mv_pos = vec4f({}, 1.0) * ubuf.postex_mtx[in_pnmtxidx];"
         "\n    out.pos = vec4f(mv_pos, 1.0) * ubuf.proj;",
         vtx_attr(config, GX_VA_POS));
+    if (config.psxSnap) {
+      // aurora::gfx::set_psx_mode: the vertex lands on a pixel of a 240-line screen (the
+      // PlayStation's GTE gave whole-pixel screen coordinates), so geometry jitters and
+      // seams open a crack as it moves. Grid cells are square, counted from the corner.
+      vtxXfrAttrsPre +=
+          "\n    if (out.pos.w > 1e-6) {"
+          "\n        let psx_cell = max(ubuf.render_viewport_size.y / 240.0, 1.0);"
+          "\n        let psx_px = (out.pos.xy / out.pos.w * 0.5 + 0.5) * ubuf.render_viewport_size;"
+          "\n        let psx_snapped = round(psx_px / psx_cell) * psx_cell;"
+          "\n        out.pos = vec4f((psx_snapped / ubuf.render_viewport_size * 2.0 - 1.0) * out.pos.w, out.pos.zw);"
+          "\n    }";
+    }
   } else if (config.lineMode == 3) {
     // GX_POINTS: expand single vertex to axis-aligned screen-space square
     vtxXfrAttrsPre +=
@@ -1455,10 +1479,22 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       continue;
     }
     const auto& tcg = config.tcgs[i];
+    // aurora::gfx::set_psx_mode: texture coordinates interpolated linearly in screen space,
+    // without perspective correction, as the PlayStation's rasteriser did (affine mapping).
+    // The perspective-correct coordinate goes along too, and the affine one may stray from
+    // it by at most psx_affine_limit() of the texture: the console's games cut big
+    // polygons near the camera into small ones, and a GameCube floor's few large
+    // triangles, some reaching behind the camera, otherwise warp into streaks and smears.
+    // Projected coordinates (GX_TG_MTX3x4) and emboss offsets stay perspective correct.
+    const bool affine = config.psxAffine && tcg.type != GX_TG_MTX3x4 && !is_emboss_texgen(tcg.type);
     if (tcg.type == GX_TG_MTX3x4) {
       vtxOutAttrs += fmt::format("\n    @location({}) tex{}_uvw: vec3f,", vtxOutIdx++, i);
     } else {
-      vtxOutAttrs += fmt::format("\n    @location({}) tex{}_uv: vec2f,", vtxOutIdx++, i);
+      vtxOutAttrs += fmt::format("\n    @location({}){} tex{}_uv: vec2f,", vtxOutIdx++,
+                                 affine ? " @interpolate(linear)" : "", i);
+    }
+    if (affine) {
+      vtxOutAttrs += fmt::format("\n    @location({}) tex{}_uvp: vec2f,", vtxOutIdx++, i);
     }
     if (is_emboss_texgen(tcg.type)) {
       // Emboss bump: offset the source texcoord by the light projected onto tangent/binormal
@@ -1537,7 +1573,14 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       fragmentFnPre += fmt::format("\n    var tex{0}_uv = in.tex{0}_uvw.xy / in.tex{0}_uvw.z;", i);
     } else {
       vtxXfrAttrs += fmt::format("\n    out.tex{0}_uv = tc{0}_proj.xy;", i);
-      fragmentFnPre += fmt::format("\n    var tex{0}_uv = in.tex{0}_uv.xy;", i);
+      if (affine) {
+        vtxXfrAttrs += fmt::format("\n    out.tex{0}_uvp = tc{0}_proj.xy;", i);
+        fragmentFnPre += fmt::format(
+            "\n    var tex{0}_uv = in.tex{0}_uvp + clamp(in.tex{0}_uv - in.tex{0}_uvp, vec2f(-{1}), vec2f({1}));", i,
+            psx_affine_limit());
+      } else {
+        fragmentFnPre += fmt::format("\n    var tex{0}_uv = in.tex{0}_uv.xy;", i);
+      }
     }
   }
   // Multiple TEV stages may reference the same indirect stage,

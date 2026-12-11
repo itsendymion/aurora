@@ -389,6 +389,16 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   config.shaderConfig.fogRangeEnabled = g_gxState.fog.rangeEnabled;
   config.shaderConfig.toonLighting = g_toonLighting;
   config.shaderConfig.backdropHint = g_gxState.backdropHint;
+  if (g_psxMode.enabled && g_gxState.projType == GX_PERSPECTIVE) {
+    // Effects (additive draws, and draws that write no depth: spells, glows) keep their
+    // sub-pixel positions: snapped, a spell's stacked layers (Noxus's rings) lost pieces
+    // to each other. Scenery and characters are snapped whatever their blend mode, since
+    // the game leaves blending on for most of them.
+    const bool additive = g_gxState.blendMode == GX_BM_BLEND && g_gxState.blendFacDst == GX_BL_ONE;
+    const bool simple = g_psxMode.simpleDrawsUnsnapped && g_gxState.numTevStages <= 2;
+    config.shaderConfig.psxSnap = g_psxMode.snap && g_gxState.depthUpdate && !additive && !simple;
+    config.shaderConfig.psxAffine = g_psxMode.affine;
+  }
   u8 vtxOffset = 0;
   for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
     const auto attr = static_cast<GXAttr>(i);
@@ -534,7 +544,17 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
     samplerEntry.binding = i * 2 + 1;
     if (tex && (info.sampledTextures[i] || info.sampledIndTextures[i])) {
       textureEntry.textureView = tex.ref->sampleTextureView.Get();
-      samplerEntry.sampler = gfx::sampler_ref(tex.get_descriptor()).Get();
+      auto sampler = tex.get_descriptor();
+      if (g_psxMode.enabled && g_psxMode.nearest && g_gxState.projType == GX_PERSPECTIVE) {
+        // The PlayStation sampled textures point by point and had no mipmaps.
+        sampler.magFilter = wgpu::FilterMode::Nearest;
+        sampler.minFilter = wgpu::FilterMode::Nearest;
+        sampler.mipmapFilter = wgpu::MipmapFilterMode::Nearest;
+        sampler.lodMinClamp = 0.f;
+        sampler.lodMaxClamp = 0.f;
+        sampler.maxAnisotropy = 1;
+      }
+      samplerEntry.sampler = gfx::sampler_ref(sampler).Get();
     } else {
       textureEntry.textureView = sEmptyTextureView.Get();
       samplerEntry.sampler = sEmptySampler.Get();
@@ -647,10 +667,17 @@ void shutdown() noexcept {
 bool g_toonLighting = false;
 bool g_cutoutHints = false;
 gfx::BumpMapping g_bumpMapping;
+gfx::PsxMode g_psxMode;
 } // namespace aurora::gx
 
 namespace aurora::gfx {
 void set_toon_lighting(bool enabled) noexcept { gx::g_toonLighting = enabled; }
 void set_cutout_hints(bool enabled) noexcept { gx::g_cutoutHints = enabled; }
 void set_bump_mapping(const BumpMapping& settings) noexcept { gx::g_bumpMapping = settings; }
+void set_psx_mode(const PsxMode& settings) noexcept {
+  if (gx::g_psxMode.simpleDrawsUnsnapped != settings.simpleDrawsUnsnapped) {
+    gx::g_gxState.dirty |= gx::DirtyPipeline;
+  }
+  gx::g_psxMode = settings;
+}
 } // namespace aurora::gfx
