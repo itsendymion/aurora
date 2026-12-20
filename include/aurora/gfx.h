@@ -38,6 +38,19 @@ float aurora_get_fps();
 
 void aurora_enable_vsync(bool enabled);
 
+// The player's texture filtering (skies-eternal fork change), for perspective draws only: the
+// 2D overlay keeps the game's choice. filter: as the game sets each texture, Sharp (nearest,
+// crisp texels) or Smooth (linear). anisotropy: 0 or 1 leaves it to the game (GX_ANISO_*,
+// scaled to AuroraConfig.maxTextureAnisotropy); 2 to 16 is forced on every texture drawn with
+// linear filtering, as Dolphin's setting is, and never on one the game filters nearest both
+// ways. Takes effect from the next texture bound.
+typedef enum {
+  AURORA_TEXTURE_FILTER_GAME,
+  AURORA_TEXTURE_FILTER_NEAREST,
+  AURORA_TEXTURE_FILTER_LINEAR,
+} AuroraTextureFilter;
+void aurora_set_texture_filtering(AuroraTextureFilter filter, uint16_t anisotropy);
+
 // Merge small draws (skies-eternal fork change; off by default, or AURORA_MERGE_SMALL_DRAWS=1).
 // For a game that invalidates the vertex cache before every primitive and points a texture
 // coordinate array at each primitive's own few coordinates, so no two draws share state: an

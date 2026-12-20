@@ -15,8 +15,10 @@
 #include "gx_fmt.hpp"
 
 #include <absl/container/flat_hash_map.h>
+#include <aurora/gfx.h>
 #include <tracy/Tracy.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cfloat>
@@ -45,6 +47,46 @@ wgpu::BindGroupLayout sSamplerBindGroupLayout;
 wgpu::PipelineLayout sPipelineLayout;
 
 std::atomic<int> sPendingViewportPolicy{-1};
+
+// aurora_set_texture_filtering: the player's texture filter and anisotropy (0: as the game sets them).
+std::atomic<int> sTextureFilter{AURORA_TEXTURE_FILTER_GAME};
+std::atomic<uint16_t> sForcedAnisotropy{0};
+
+// The player's texture filtering over a perspective draw's sampler, as Dolphin applies its own:
+// Sharp samples nearest (mipmaps stay, picked nearest), Smooth linear; a forced anisotropy goes
+// on every texture that filters linearly either way (one the game filters nearest both ways is
+// pixel art and stays so), turning its filters linear as anisotropic sampling requires. One
+// with no mipmaps gains too, since the anisotropic taps are spread over its one level (the LOD
+// clamp keeps it there). Not a texture with hand-made mip levels (hasArbitraryMips), which
+// pick their level on purpose.
+void apply_player_filtering(wgpu::SamplerDescriptor& sampler, bool arbitraryMips) noexcept {
+  const int filter = sTextureFilter.load(std::memory_order_relaxed);
+  const bool mips = sampler.mipmapFilter != wgpu::MipmapFilterMode::Undefined;
+  if (filter == AURORA_TEXTURE_FILTER_NEAREST) {
+    sampler.magFilter = wgpu::FilterMode::Nearest;
+    sampler.minFilter = wgpu::FilterMode::Nearest;
+    if (mips) {
+      sampler.mipmapFilter = wgpu::MipmapFilterMode::Nearest;
+    }
+    sampler.maxAnisotropy = 1;
+    return;
+  }
+  if (filter == AURORA_TEXTURE_FILTER_LINEAR) {
+    sampler.magFilter = wgpu::FilterMode::Linear;
+    sampler.minFilter = wgpu::FilterMode::Linear;
+    if (mips) {
+      sampler.mipmapFilter = wgpu::MipmapFilterMode::Linear;
+    }
+  }
+  const uint16_t anisotropy = sForcedAnisotropy.load(std::memory_order_relaxed);
+  if (anisotropy > 1 && !arbitraryMips &&
+      (sampler.magFilter == wgpu::FilterMode::Linear || sampler.minFilter == wgpu::FilterMode::Linear)) {
+    sampler.magFilter = wgpu::FilterMode::Linear;
+    sampler.minFilter = wgpu::FilterMode::Linear;
+    sampler.mipmapFilter = wgpu::MipmapFilterMode::Linear;
+    sampler.maxAnisotropy = anisotropy;
+  }
+}
 
 template <typename T>
 T round_away_from_zero(float value) noexcept {
@@ -576,6 +618,9 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
     if (tex && (info.sampledTextures[i] || info.sampledIndTextures[i])) {
       textureEntry.textureView = tex.ref->sampleTextureView.Get();
       auto sampler = tex.get_descriptor();
+      if (g_gxState.projType == GX_PERSPECTIVE) {
+        apply_player_filtering(sampler, tex.ref->hasArbitraryMips);
+      }
       if (g_psxMode.enabled && g_psxMode.nearest && g_gxState.projType == GX_PERSPECTIVE) {
         // The PlayStation sampled textures point by point and had no mipmaps.
         sampler.magFilter = wgpu::FilterMode::Nearest;
@@ -752,3 +797,11 @@ void set_psx_mode(const PsxMode& settings) noexcept {
   gx::g_psxMode = settings;
 }
 } // namespace aurora::gfx
+
+void aurora_set_texture_filtering(AuroraTextureFilter filter, uint16_t anisotropy) {
+  if (filter != AURORA_TEXTURE_FILTER_NEAREST && filter != AURORA_TEXTURE_FILTER_LINEAR) {
+    filter = AURORA_TEXTURE_FILTER_GAME;
+  }
+  aurora::gx::sTextureFilter.store(filter, std::memory_order_relaxed);
+  aurora::gx::sForcedAnisotropy.store(std::min<uint16_t>(anisotropy, 16), std::memory_order_relaxed);
+}

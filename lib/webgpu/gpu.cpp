@@ -1191,7 +1191,34 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uin
   gfx::gpu_synchronize();
   resize_swapchain_internal(width, height, nativeWidth, nativeHeight, force);
 }
+
+uint32_t set_msaa(uint32_t samples) noexcept {
+  // WebGPU promises 1 and 4 samples for every renderable format; 2 and 8 need more of Dawn.
+  samples = samples >= 4 ? 4 : 1;
+  if (!g_device || samples == g_graphicsConfig.msaaSamples) {
+    return g_graphicsConfig.msaaSamples;
+  }
+  if (samples > 1 && g_graphicsConfig.normalBuffer) {
+    Log.warn("MSAA stays off: the scene's normal buffer is in use, and it has one sample");
+    return g_graphicsConfig.msaaSamples;
+  }
+  gfx::gpu_synchronize();
+  g_graphicsConfig.msaaSamples = samples;
+  g_config.msaa = samples;
+  // Copies and bind groups made against the old targets, and the targets themselves.
+  gx::clear_copy_texture_cache();
+  gfx::clear_caches();
+  if (g_frameBuffer.size.width != 0 && g_frameBuffer.size.height != 0) {
+    resize_swapchain_internal(g_frameBuffer.size.width, g_frameBuffer.size.height,
+                              g_graphicsConfig.surfaceConfiguration.width,
+                              g_graphicsConfig.surfaceConfiguration.height, true);
+  }
+  Log.info("MSAA: {} samples", samples);
+  return samples;
+}
 } // namespace aurora::webgpu
+
+uint32_t aurora_set_msaa(uint32_t samples) { return aurora::webgpu::set_msaa(samples); }
 
 void aurora_enable_vsync(const bool enabled) {
   aurora::webgpu::g_vsyncEnabled.store(enabled, std::memory_order_release);

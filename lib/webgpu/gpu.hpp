@@ -69,6 +69,8 @@ bool refresh_surface(bool recreate = true);
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight, bool force = false);
 TextureWithSampler create_render_texture(uint32_t width, uint32_t height, bool multisampled);
 bool enable_normal_buffer();
+// aurora_set_msaa: the scene's sample count from the next frame (1 or 4), unless the normal buffer is in use.
+uint32_t set_msaa(uint32_t samples) noexcept;
 const TextureWithSampler& present_source() noexcept;
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source);
 void set_resampler(AuroraSampler sampler) noexcept;

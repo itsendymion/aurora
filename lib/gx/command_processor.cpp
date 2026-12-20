@@ -27,6 +27,9 @@
 
 #include <algorithm>
 #include <cmath>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -237,6 +240,44 @@ static bool off_screen(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* vertic
   // A component that is not finite (all exponent bits set) leaves the draw in, as it was found
   // at the end rather than at once: no branch per component in the loop.
   u32 notFinite = 0;
+#if defined(__ARM_NEON)
+  // A position a load: x, y and z in three lanes (the fourth is the bytes after them, never
+  // used), each lane's least replaced only by a smaller value and its most only by a larger
+  // one, as std::min and std::max do below, so the box is the same to the bit. The loop below
+  // was 5% of the game thread on the Valuan ship's deck on an Odin 2 Portal. A load reads 4
+  // bytes past the position, inside the next vertex; the last one goes through a copy.
+  {
+    float32x4_t lo4 = vdupq_n_f32(INFINITY);
+    float32x4_t hi4 = vdupq_n_f32(-INFINITY);
+    uint32x4_t bad4 = vdupq_n_u32(0);
+    const uint32x4_t exponent = vdupq_n_u32(0x7F800000u);
+    const auto take = [&](uint8x16_t raw) {
+      const uint32x4_t bits = vreinterpretq_u32_u8(vrev32q_u8(raw)); // the stream is big-endian
+      bad4 = vorrq_u32(bad4, vceqq_u32(vandq_u32(bits, exponent), exponent));
+      const float32x4_t f = vreinterpretq_f32_u32(bits);
+      lo4 = vbslq_f32(vcltq_f32(f, lo4), f, lo4);
+      hi4 = vbslq_f32(vcltq_f32(hi4, f), f, hi4);
+    };
+    const u8* at = vertices + offset;
+    for (u32 v = 0; v + 1 < vtxCount; ++v, at += vtxSize) {
+      take(vld1q_u8(at));
+    }
+    u8 last[16] = {};
+    std::memcpy(last, at, 12);
+    take(vld1q_u8(last));
+    float l4[4];
+    float h4[4];
+    u32 b4[4];
+    vst1q_f32(l4, lo4);
+    vst1q_f32(h4, hi4);
+    vst1q_u32(b4, bad4);
+    for (int c = 0; c < 3; ++c) {
+      lo[c] = l4[c];
+      hi[c] = h4[c];
+      notFinite |= b4[c];
+    }
+  }
+#else
   const u8* at = vertices + offset;
   for (u32 v = 0; v < vtxCount; ++v, at += vtxSize) {
     for (int c = 0; c < 3; ++c) {
@@ -250,6 +291,7 @@ static bool off_screen(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* vertic
       hi[c] = std::max(hi[c], f);
     }
   }
+#endif
   if (notFinite != 0) {
     return false;
   }
@@ -901,21 +943,42 @@ struct VtxDescOverride {
   VtxDescOverride& operator=(const VtxDescOverride&) = delete;
 };
 
+// A draw's expansion as it is worked out before the draw is known to be pushed: the
+// coordinates' sources and the stream's steps (expand_small_arrays), the stream itself built
+// only for a draw that is (fill_small_arrays). On the Valuan ship's deck most draws are then
+// left out as off screen, and building their streams was 3% of the game thread on an Odin 2
+// Portal.
+struct SmallArraySource {
+  const u8* bytes = nullptr;
+  u32 size = 0;
+  u32 elemBytes = 0;
+  u8 compSize = 0;
+  bool swap = false;
+};
+struct SmallArrayStep {
+  u32 len;
+  s32 t;      // the expanded coordinate set, or -1 to copy
+  u32 stride; // of its array, when expanded
+  bool index8;
+};
+struct SmallArrays {
+  std::array<SmallArraySource, 8> sources{};
+  std::array<SmallArrayStep, GX_VA_TEX7 - GX_VA_PNMTXIDX + 1> steps{};
+  size_t stepCount = 0;
+  u32 newSize = 0;
+  u16 vtxCount = 0;
+  const u8* vertices = nullptr;
+};
+
 static ExpandedDraw expand_small_arrays(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* vertices,
-                                        ByteBuffer& out) noexcept {
+                                        SmallArrays& plan) noexcept {
   ExpandedDraw result;
   if (!sMergeSmallDraws || vtxCount == 0) {
     return result;
   }
   const auto& vtxFmt = g_gxState.vtxFmts[fmt];
-  struct Source {
-    const u8* bytes = nullptr;
-    u32 size = 0;
-    u32 elemBytes = 0;
-    u8 compSize = 0;
-    bool swap = false;
-  };
-  std::array<Source, 8> sources{};
+  auto& sources = plan.sources;
+  sources = {};
   for (int t = 0; t < 8; ++t) {
     const int i = GX_VA_TEX0 + t;
     const auto type = g_gxState.vtxDesc[i];
@@ -939,7 +1002,7 @@ static ExpandedDraw expand_small_arrays(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize,
     if (array.replayType != 0xFF || bytes == nullptr) {
       continue;
     }
-    sources[t] = Source{static_cast<const u8*>(bytes), size, elemBytes, compSize, array.le && compSize > 1};
+    sources[t] = SmallArraySource{static_cast<const u8*>(bytes), size, elemBytes, compSize, array.le && compSize > 1};
     result.mask |= 1u << t;
   }
   if (result.mask == 0) {
@@ -952,20 +1015,11 @@ static ExpandedDraw expand_small_arrays(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize,
       newSize += sources[t].elemBytes - (g_gxState.vtxDesc[GX_VA_TEX0 + t] == GX_INDEX8 ? 1 : 2);
     }
   }
-  out.clear();
-  out.append_zeroes(size_t(newSize) * vtxCount);
-  u8* dst = out.data();
-  const u8* src = vertices;
   // Each present attribute's length in the stream and whether it is expanded, worked out once
   // for the draw rather than for every vertex; a run of attributes copied as they are is one step.
-  struct Step {
-    u32 len;
-    s32 t;      // the expanded coordinate set, or -1 to copy
-    u32 stride; // of its array, when expanded
-    bool index8;
-  };
-  std::array<Step, GX_VA_TEX7 - GX_VA_PNMTXIDX + 1> steps;
-  size_t stepCount = 0;
+  auto& steps = plan.steps;
+  size_t& stepCount = plan.stepCount;
+  stepCount = 0;
   for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
     const auto type = g_gxState.vtxDesc[i];
     if (type == GX_NONE) {
@@ -986,8 +1040,39 @@ static ExpandedDraw expand_small_arrays(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize,
       steps[stepCount - 1].len += len; // attributes copied as they are, one after another: one copy
       continue;
     }
-    steps[stepCount++] = Step{len, expand ? t : -1, g_gxState.arrays[i].stride, type == GX_INDEX8};
+    steps[stepCount++] = SmallArrayStep{len, expand ? t : -1, g_gxState.arrays[i].stride, type == GX_INDEX8};
   }
+  // Every index inside its array, or the draw is left as the game made it.
+  const u8* src = vertices;
+  for (u16 v = 0; v < vtxCount; ++v) {
+    for (size_t k = 0; k < stepCount; ++k) {
+      const auto& step = steps[k];
+      if (step.t >= 0) {
+        const auto& source = sources[step.t];
+        const u32 index = step.index8 ? src[0] : (u32(src[0]) << 8 | src[1]);
+        if (index * step.stride + source.elemBytes > source.size) {
+          return {};
+        }
+      }
+      src += step.len;
+    }
+  }
+  plan.newSize = newSize;
+  plan.vtxCount = vtxCount;
+  plan.vertices = vertices;
+  return result;
+}
+
+// The stream expand_small_arrays worked out, built in out.
+static void fill_small_arrays(const SmallArrays& plan, ByteBuffer& out) noexcept {
+  const auto& sources = plan.sources;
+  const auto& steps = plan.steps;
+  const size_t stepCount = plan.stepCount;
+  const u16 vtxCount = plan.vtxCount;
+  out.clear();
+  out.append_zeroes(size_t(plan.newSize) * vtxCount);
+  u8* dst = out.data();
+  const u8* src = plan.vertices;
   for (u16 v = 0; v < vtxCount; ++v) {
     for (size_t k = 0; k < stepCount; ++k) {
       const auto& step = steps[k];
@@ -996,9 +1081,6 @@ static ExpandedDraw expand_small_arrays(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize,
         const auto& source = sources[step.t];
         const u32 index = step.index8 ? src[0] : (u32(src[0]) << 8 | src[1]);
         const u32 at = index * step.stride;
-        if (at + source.elemBytes > source.size) {
-          return {}; // an index past its array: leave the draw as the game made it
-        }
         const u8* elem = source.bytes + at;
         if (source.swap) {
           for (u32 c = 0; c < source.elemBytes; c += source.compSize) {
@@ -1017,7 +1099,6 @@ static ExpandedDraw expand_small_arrays(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize,
       src += len;
     }
   }
-  return result;
 }
 
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
@@ -1080,12 +1161,20 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   // Texture coordinates the game indexes from small arrays of their own are carried in the
   // vertex stream instead, so the draws merge (expand_small_arrays).
   static ByteBuffer expanded;
-  const ExpandedDraw exp = expand_small_arrays(fmt, vtxCount, vtxSize, vertices, expanded);
+  static SmallArrays smallArrays;
+  const ExpandedDraw exp = expand_small_arrays(fmt, vtxCount, vtxSize, vertices, smallArrays);
   const u8* streamVertices = vertices; // positions where off_screen reads them, before expansion
-  if (exp.mask != 0) {
-    vertices = expanded.data();
-  }
-  const size_t vertexBytes = exp.mask != 0 ? expanded.size() : vertexData.size();
+  const size_t vertexBytes = exp.mask != 0 ? size_t(smallArrays.newSize) * vtxCount : vertexData.size();
+  // The stream as pushed: built here, for a draw that is.
+  bool filled = false;
+  const auto stream = [&]() noexcept -> const u8* {
+    if (exp.mask != 0 && !filled) {
+      fill_small_arrays(smallArrays, expanded);
+      vertices = expanded.data();
+      filled = true;
+    }
+    return vertices;
+  };
   sDrawExpandMask = exp.mask;
   if (exp.mask != sDrawCache.expandMask) {
     g_gxState.dirty |= DirtyPipeline;
@@ -1210,7 +1299,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
         replay::note_draw_textures();
         return;
       }
-      const gfx::Range vertRange = gfx::push_verts(vertices, vertexBytes, 4);
+      const gfx::Range vertRange = gfx::push_verts(stream(), vertexBytes, 4);
       u32 numIndices = 0;
       gfx::Range idxRange;
       if (prim != GX_TRIANGLES) {
@@ -1224,7 +1313,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       return;
     }
   }
-  gfx::Range vertRange = gfx::push_verts(vertices, vertexBytes, canMerge ? 0 : 4);
+  gfx::Range vertRange = gfx::push_verts(stream(), vertexBytes, canMerge ? 0 : 4);
 
   // Try to merge with previous draw call
   if (canMerge) {

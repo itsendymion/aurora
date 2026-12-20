@@ -154,6 +154,11 @@ void aurora_set_log_level(AuroraLogLevel level);
 void aurora_set_pause_on_focus_lost(bool value);
 void aurora_set_background_input(bool value);
 void aurora_set_resampler(AuroraSampler sampler);
+// The scene's multisampling after startup (skies-eternal fork change): 1 (off) or 4 samples,
+// from the next frame; anything else is taken as the nearest of the two. The normal buffer
+// (aurora::gfx effects that read the scene's normals) has one sample, so while it is in use
+// multisampling stays off. Returns the samples now in use.
+uint32_t aurora_set_msaa(uint32_t samples);
 /** Sets the clock timescale. Default 1.0f. 0.0f is paused. Range 0.0f-16.0f. */
 void aurora_set_timescale(float scale);
 

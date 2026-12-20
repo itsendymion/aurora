@@ -1096,8 +1096,36 @@ static std::string psx_affine_limit() noexcept {
   return limit;
 }
 
-std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode,
-                                uint32_t normalAttachment) noexcept {
+// A multisampled target (skies-eternal fork change): every vertex output is interpolated at the
+// centroid of the samples a pixel covers rather than at its centre, which on an edge pixel can
+// lie outside the triangle. Without it a texture coordinate there is extrapolated past the
+// triangle's own, and a cutout's edge or a sheet of cloud drawn on part of a texture picks up
+// texels beyond it: dotted grey lines along the edges of the far clouds on Skies' sky (found by
+// the Skies recomp with MSAA on; Dolphin samples at the centroid under MSAA for the same reason).
+static std::string centroid_outputs(const std::string& outputs) {
+  std::string out;
+  out.reserve(outputs.size() + outputs.size() / 2);
+  size_t start = 0;
+  while (start < outputs.size()) {
+    size_t end = outputs.find('\n', start + 1);
+    if (end == std::string::npos) {
+      end = outputs.size();
+    }
+    std::string line = outputs.substr(start, end - start);
+    if (const auto linear = line.find("@interpolate(linear)"); linear != std::string::npos) {
+      line.replace(linear, sizeof("@interpolate(linear)") - 1, "@interpolate(linear, centroid)");
+    } else if (const auto location = line.find("@location("); location != std::string::npos) {
+      const auto close = line.find(')', location);
+      line.insert(close + 1, " @interpolate(perspective, centroid)");
+    }
+    out += line;
+    start = end;
+  }
+  return out;
+}
+
+std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode, uint32_t normalAttachment,
+                                bool centroid) noexcept {
   ZoneScoped;
   const auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
   const auto info = build_shader_info(config);
@@ -2502,7 +2530,8 @@ fn vs_main(
 fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
 }}
 )""",
-                  uniBufAttrs, texBindings, vtxOutAttrs, vtxInAttrs, vtxXfrAttrs, fragmentFn, fragmentFnPre,
+                  uniBufAttrs, texBindings, centroid ? centroid_outputs(vtxOutAttrs) : vtxOutAttrs, vtxInAttrs,
+                  vtxXfrAttrs, fragmentFn, fragmentFnPre,
                   vtxXfrAttrsPre, uniformPre, fragmentOutput, fragmentOutputType, fragmentReturn);
   if (dstAlphaMode == DstAlphaMode::DualSource) {
     shaderSource.insert(0, "enable dual_source_blending;\n");
@@ -2531,8 +2560,12 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTar
       normalAttachment = i;
     }
   }
-  const auto shaderSource = build_shader_source(config, dstAlphaMode, normalAttachment);
-  const auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
+  const bool centroid = layout.sampleCount > 1;
+  const auto shaderSource = build_shader_source(config, dstAlphaMode, normalAttachment, centroid);
+  auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
+  if (centroid) {
+    hash = xxh3_hash(centroid, hash);
+  }
   wgpu::ShaderSourceWGSL wgslDescriptor{};
   wgslDescriptor.code = shaderSource.c_str();
   const auto label = fmt::format("GX Shader {:x}", hash);

@@ -363,25 +363,43 @@ std::vector<u8> sArrayScratch;
 // What sArrays and sPrevArrays hold for an address, as array_bytes last found it: each draw
 // with an indexed texture coordinate array looks both up, and on the Valuan ship's deck that
 // was 2% of the game thread, nearly always for an address the draw before it had. Entries are
-// good until the tables are cleared or swapped (sArrayGeneration); array_bytes is the only
-// place that adds to sArrays, and it updates the entry as it adds.
+// good until the tables are cleared (sArrayGeneration moves by 2) or swapped (by 1); array_bytes
+// is the only place that adds to sArrays, and it updates the entry as it adds. At a swap this
+// tick's table becomes the previous tick's and this tick's starts empty, so an entry from the
+// tick before carries over: what it knew of cur is now prev, and cur is known absent (an add
+// since the swap would have gone through this entry). Each such tick's first lookups were
+// still 2.6% of the game thread on the Valuan ship's deck on an Odin 2 Portal.
 struct ArrayMemo {
   const void* data = nullptr;
   u32 generation = 0;
   u8 known = 0; // 1: cur looked up, 2: prev looked up
+  u8 same = 0;  // cur's bytes against prev's: 0 not compared yet, 1 differ, 2 the same
   bool hasCur = false;
   bool hasPrev = false;
   ArrayCopy cur{};
   ArrayCopy prev{};
 };
-std::array<ArrayMemo, 64> sArrayMemo{};
-u32 sArrayGeneration = 1;
+std::array<ArrayMemo, 256> sArrayMemo{};
+u32 sArrayGeneration = 2;
 
 ArrayMemo& array_memo(const void* data) noexcept {
-  auto& m = sArrayMemo[(reinterpret_cast<uintptr_t>(data) >> 4) & (sArrayMemo.size() - 1)];
-  if (m.data != data || m.generation != sArrayGeneration) {
-    m = ArrayMemo{.data = data, .generation = sArrayGeneration};
+  const u64 mixed = static_cast<u64>(reinterpret_cast<uintptr_t>(data)) * 0x9E3779B97F4A7C15ull;
+  auto& m = sArrayMemo[mixed >> 56];
+  if (m.data == data && m.generation == sArrayGeneration) {
+    return m;
   }
+  if (m.data == data && m.generation + 1 == sArrayGeneration) {
+    const bool knewCur = (m.known & 1) != 0;
+    m.generation = sArrayGeneration;
+    m.known = knewCur ? 3 : 1;
+    m.same = 0;
+    m.prev = m.cur;
+    m.hasPrev = knewCur && m.hasCur;
+    m.hasCur = false;
+    m.cur = {};
+    return m;
+  }
+  m = ArrayMemo{.data = data, .generation = sArrayGeneration};
   return m;
 }
 
@@ -4651,6 +4669,7 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
     memo_cur(m);
     if (!m.hasCur) {
       m.hasCur = true;
+      m.same = 0;
       m.cur = ArrayCopy{static_cast<u32>(sArrayBytes.size()), array.size};
       sArrays.emplace(array.data, m.cur);
       const auto* bytes = static_cast<const u8*>(array.data);
@@ -4669,7 +4688,10 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
   }
   const u8* b = &sArrayBytes[m.cur.offset];
   const u8* a = &sPrevArrayBytes[m.prev.offset];
-  if (std::memcmp(a, b, array.size) == 0) {
+  if (m.same == 0) {
+    m.same = std::memcmp(a, b, array.size) == 0 ? 2 : 1;
+  }
+  if (m.same == 2) {
     return array.data;
   }
   const auto& attrFmt = g_gxState.vtxFmts[fmt].attrs[attr];
@@ -5503,7 +5525,7 @@ void aurora_replay_enable(bool enabled) {
     sPrevDrawTextures = {};
     sArrays = {};
     sPrevArrays = {};
-    ++sArrayGeneration;
+    sArrayGeneration += 2; // no entry carries over a clear (array_memo)
     sArrayBytes = {};
     sPrevArrayBytes = {};
     sTurns = {};
