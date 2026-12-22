@@ -24,6 +24,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -326,6 +327,13 @@ Tunables sTunables;
 AuroraReplayStats sStats{};
 
 std::vector<u8> sCapture;
+// The blocks the game freed after the tick's stream read them, in the order freed, with their
+// bytes as freed (aurora_replay_set_freed; the copies are the caller's), and during a replay
+// the first of them the decode has not passed yet.
+std::vector<AuroraReplayFreed> sFreed;
+size_t sFreedNext = 0;
+// Ranges a replay reads that lie only partly in a freed block, put together (source).
+std::deque<std::vector<u8>> sStitched;
 // The kept tick's marks (aurora_replay_mark): where in sCapture, the callback, and its
 // payload's place in sMarkBytes.
 struct Mark {
@@ -4545,22 +4553,40 @@ void decode_range(const std::vector<u8>& bytes, size_t offset, size_t end) noexc
   }
 }
 
+// Decodes the kept stream up to `end`, stopping where the game freed a block the stream had
+// read (sFreed, in the order freed): the commands before that read the block's copy (source),
+// the ones after it what the game put there next.
+void decode_to(const std::vector<u8>& bytes, size_t& offset, size_t end) noexcept {
+  while (sFreedNext < sFreed.size() && sFreed[sFreedNext].position <= end) {
+    const size_t position = std::max<size_t>(sFreed[sFreedNext].position, offset);
+    decode_range(bytes, offset, position);
+    if (sFailed) {
+      return;
+    }
+    offset = position;
+    ++sFreedNext;
+  }
+  decode_range(bytes, offset, end);
+  offset = end;
+}
+
 // Decodes the kept stream, running each mark's callback where the first decode met it. The
 // views and tasks are commands in the stream (on_view, on_task), met where they were written.
 void decode(const std::vector<u8>& bytes) noexcept {
   size_t offset = 0;
   sView = -1;
   sTask = 0;
+  sFreedNext = 0;
+  sStitched.clear();
   for (const auto& mark : sMarks) {
-    decode_range(bytes, offset, mark.offset);
+    decode_to(bytes, offset, mark.offset);
     if (sFailed) {
       return;
     }
-    offset = mark.offset;
     mark.callback(sMarkBytes.data() + mark.data, mark.size);
     ++sStats.marksReplayed;
   }
-  decode_range(bytes, offset, bytes.size());
+  decode_to(bytes, offset, bytes.size());
 }
 } // namespace
 
@@ -4592,6 +4618,47 @@ void note_read(const void* data, size_t size) noexcept {
     seen = range;
     sReads.push_back(range);
   }
+}
+
+const void* source(const void* data, size_t size) noexcept {
+  if (!sReplaying || sFreedNext >= sFreed.size() || data == nullptr || size == 0) {
+    return data;
+  }
+  const auto begin = reinterpret_cast<uintptr_t>(data);
+  const auto end = begin + size;
+  const auto overlaps = [begin, end](const AuroraReplayFreed& block) {
+    const auto at = reinterpret_cast<uintptr_t>(block.data);
+    return at < end && begin < at + block.size;
+  };
+  size_t first = sFreedNext;
+  while (first < sFreed.size() && !overlaps(sFreed[first])) {
+    ++first;
+  }
+  if (first == sFreed.size()) {
+    return data;
+  }
+  // The block freed first is the one the commands here read: one freed later at the same
+  // address was allocated after it.
+  {
+    const auto& block = sFreed[first];
+    const auto at = reinterpret_cast<uintptr_t>(block.data);
+    if (at <= begin && end <= at + block.size) {
+      return static_cast<const u8*>(block.copy) + (begin - at);
+    }
+  }
+  auto& bytes = sStitched.emplace_back(size);
+  std::memcpy(bytes.data(), data, size);
+  for (size_t i = sFreed.size(); i-- > first;) {
+    const auto& block = sFreed[i];
+    if (!overlaps(block)) {
+      continue;
+    }
+    const auto at = reinterpret_cast<uintptr_t>(block.data);
+    const auto from = std::max(begin, at);
+    const auto to = std::min(end, at + block.size);
+    std::memcpy(bytes.data() + (from - begin), static_cast<const u8*>(block.copy) + (from - at), to - from);
+  }
+  return bytes.data();
 }
 
 void fail(const char* why) noexcept {
@@ -4660,9 +4727,10 @@ void write_array_comp(u8* p, u8 type, u8 frac, u8 size, bool le, float value) no
 const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) noexcept {
   array.replayType = 0xFF;
   size = array.size;
+  const void* const live = source(array.data, array.size); // a freed block's copy, on a replay
   if (attr < GX_VA_TEX0 || attr > GX_VA_TEX7 || array.data == nullptr || array.size == 0 ||
       array.size > MaxArrayCopy) {
-    return array.data;
+    return live;
   }
   if (sRecording) {
     auto& m = array_memo(array.data);
@@ -4678,21 +4746,26 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
     return array.data;
   }
   if (!sReplaying || sCut || sTunables.blend == 0.f || sTunables.uvs == 0.f || sMotion == 1.f) {
-    return array.data;
+    return live;
   }
   auto& m = array_memo(array.data);
   memo_cur(m);
   memo_prev(m);
   if (!m.hasCur || !m.hasPrev || m.cur.size != array.size || m.prev.size != array.size) {
-    return array.data;
+    return live;
   }
   const u8* b = &sArrayBytes[m.cur.offset];
   const u8* a = &sPrevArrayBytes[m.prev.offset];
+  // The first decode kept the array first read at this address. Where the game freed that and
+  // built another in its place within the tick, a draw of the other has bytes of its own.
+  if (!sFreed.empty() && std::memcmp(b, live, array.size) != 0) {
+    return live;
+  }
   if (m.same == 0) {
     m.same = std::memcmp(a, b, array.size) == 0 ? 2 : 1;
   }
   if (m.same == 2) {
-    return array.data;
+    return live;
   }
   const auto& attrFmt = g_gxState.vtxFmts[fmt].attrs[attr];
   const u8 type = static_cast<u8>(attrFmt.type);
@@ -4701,7 +4774,7 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
   const u8 compSize = comp_type_size(attr, attrFmt.type);
   const u32 stride = array.stride;
   if (stride == 0 || comps * compSize > stride || compSize > 4 || comps * 4 > 255) {
-    return array.data;
+    return live;
   }
   const u32 count = array.size / stride;
   // A coordinate that moved further than texjump (a flipbook's cell, another layout) leaves
@@ -4720,7 +4793,7 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
       const float vb = read_array_comp(b + at, type, frac, compSize, array.le);
       const float d = short_way(vb - read_array_comp(a + at, type, frac, compSize, array.le));
       if (std::abs(d) > sTunables.texJump) {
-        return array.data;
+        return live;
       }
       if (e == 0) {
         first = d;
@@ -4732,7 +4805,7 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
       }
     }
     if (uniform && first != 0.f && hi - lo > 1e-4f && std::abs(first) >= 0.5f * (hi - lo)) {
-      return array.data;
+      return live;
     }
   }
   if (sTunables.debug != 0.f) {
@@ -5531,6 +5604,8 @@ void aurora_replay_enable(bool enabled) {
     sTurns = {};
     sReads = {};
     forget_reads_seen();
+    sFreed = {};
+    sStitched = {};
     sViews = {};
     sPrevViews = {};
     sPrevTurns = {};
@@ -5615,6 +5690,7 @@ void aurora_replay_begin_tick() {
   sMarkBytes.clear();
   sReads.clear();
   forget_reads_seen();
+  sFreed.clear();
   sStart = snapshot();
   fifo::save_draw_cache(0);
   sCapturing = true;
@@ -5795,6 +5871,12 @@ bool aurora_replay_reads(const void* data, size_t size) {
   const auto it = std::upper_bound(sReads.begin(), sReads.end(), begin,
                                    [](uintptr_t value, const auto& range) { return value < range.second; });
   return it != sReads.end() && it->first < end;
+}
+
+size_t aurora_replay_position() { return sCapturing ? sCapture.size() + fifo::published_size() : SIZE_MAX; }
+
+void aurora_replay_set_freed(const AuroraReplayFreed* blocks, size_t count) {
+  sFreed.assign(blocks, blocks + count);
 }
 
 bool aurora_replay_set_tunable(const char* name, float value) {

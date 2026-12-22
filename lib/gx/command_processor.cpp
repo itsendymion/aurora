@@ -530,7 +530,8 @@ static ProcessResult process_commands(const u8* data, u32 size) noexcept {
       AURORA_ASSERT(srcOffset <= array.size && srcSize <= array.size - srcOffset,
                     "indexed XF load outside array {}: offset={}, size={}, array size={}", arrayType, srcOffset,
                     srcSize, array.size);
-      auto const* srcData = static_cast<const u8*>(array.data) + srcOffset;
+      auto const* srcData =
+          static_cast<const u8*>(replay::source(static_cast<const u8*>(array.data) + srcOffset, srcSize));
       replay::note_read(array.data, array.size);
       if (!copy_xf_data(dstAddr, srcData, len, array.le ? std::endian::little : std::endian::big)) {
 #ifndef NDEBUG
@@ -869,6 +870,16 @@ static void emit_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, DrawImmed
     instanceCount = vtxCount;
   }
   cache.lastDrawFmt = fmt;
+  if (trace_hash::g_unmerged) {
+    const auto& config = cache.config.shaderConfig;
+    bool reads = cache.shaderInfo.usedIndStages.any();
+    for (u32 i = 0; i < config.tevStageCount; ++i) {
+      const auto& stage = config.tevStages[i];
+      reads |= stage.indTexMtxId != GX_ITM_OFF || stage.indTexWrapS != GX_ITW_OFF || stage.indTexWrapT != GX_ITW_OFF ||
+               stage.indTexAddPrev;
+    }
+    trace_hash::note_unread_scales(cache.pipelineRef, reads ? ~0u : trace_hash::g_scalesAt);
+  }
   gfx::push_draw_command(DrawData{
       .pipeline = cache.pipelineRef,
       .bindGroups = cache.bindGroups,
@@ -1229,7 +1240,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     }
   }
 
-  const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 && lastDraw->immediateData.fade == 0;
+  const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 && lastDraw->immediateData.fade == 0 &&
+                        !trace_hash::g_unmerged;
   if (may_cull(prim)) {
     // Its arrays as push_gx_draw would take them (what the replay notes as read with them).
     auto& cache = sDrawCache;

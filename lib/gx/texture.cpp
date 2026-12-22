@@ -413,8 +413,9 @@ gfx::TextureHandle get_tlut_texture(const GXTlutObj_& tlut) {
   }
 
   const size_t sourceBytes = texture::tlut_source_size(tlut.numEntries);
+  const auto* source = static_cast<const u8*>(replay::source(tlut.data, sourceBytes));
   const auto handle = gfx::new_static_texture_2d(tlut.numEntries, 1, 1, gfx::tlut_texture_format(tlut.format),
-                                                 {static_cast<const u8*>(tlut.data), sourceBytes}, true, "Loaded TLUT");
+                                                 {source, sourceBytes}, true, "Loaded TLUT");
   if (tlut.tlutObjId != 0) {
     auto& cache = s_tlutObjectCaches[tlut.tlutObjId];
     cache.tlutTexture.handle = handle;
@@ -653,16 +654,19 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
   gfx::TextureHandle handle;
   uint64_t replacementId = 0;
   std::optional<TextureKeys> keys;
+  // The pixels, from a freed block's copy on a replay; obj keeps the address, which names it.
+  GXTexObj_ src = obj;
+  src.data = replay::source(obj.data, texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count()));
   if (!use_replacement(gfx::texture_replacement::find_pointer_replacement(obj), handle, replacementId)) {
     const bool buildSourceKey = gfx::texture_replacement::should_build_source_key() || BuildSourceKeyForDebug;
-    keys = hash_texture_source(obj, nullptr, buildSourceKey);
+    keys = hash_texture_source(src, nullptr, buildSourceKey);
     if (keys->sourceKey.has_value()) {
-      use_replacement(gfx::texture_replacement::find_source_replacement(obj, *keys->sourceKey), handle, replacementId);
+      use_replacement(gfx::texture_replacement::find_source_replacement(src, *keys->sourceKey), handle, replacementId);
     }
   }
   if (!handle) {
     if (!keys.has_value()) {
-      keys = hash_texture_source(obj, nullptr, BuildSourceKeyForDebug);
+      keys = hash_texture_source(src, nullptr, BuildSourceKeyForDebug);
     }
     handle = find_content_texture(keys->contentKey);
     if (!handle) {
@@ -674,7 +678,7 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
 #endif
       const size_t sourceBytes = texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
       handle = gfx::new_static_texture_2d(obj.width(), obj.height(), obj.mip_count(), obj.format(),
-                                          {static_cast<const uint8_t*>(obj.data), sourceBytes}, false, nameStr);
+                                          {static_cast<const uint8_t*>(src.data), sourceBytes}, false, nameStr);
       handle->traceKey = trace_key(keys->contentKey);
       ++s_stats.misses;
       s_stats.uploadBytes += texture_handle_size(handle);
@@ -710,23 +714,27 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
   gfx::TextureHandle handle;
   uint64_t replacementId = 0;
   std::optional<TextureKeys> keys;
+  GXTexObj_ src = obj; // as in resolve_static_texture
+  src.data = replay::source(obj.data, texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count()));
+  GXTlutObj_ srcTlut = tlut;
+  srcTlut.data = replay::source(tlut.data, tlut_source_size(tlut.numEntries));
   if (!use_replacement(gfx::texture_replacement::find_pointer_replacement(obj), handle, replacementId)) {
-    keys = hash_texture_source(obj, &tlut, gfx::texture_replacement::should_build_source_key());
+    keys = hash_texture_source(src, &srcTlut, gfx::texture_replacement::should_build_source_key());
     if (keys->sourceKey.has_value()) {
-      use_replacement(gfx::texture_replacement::find_source_replacement(obj, *keys->sourceKey), handle, replacementId);
+      use_replacement(gfx::texture_replacement::find_source_replacement(src, *keys->sourceKey), handle, replacementId);
     }
   }
   if (!handle) {
     if (!keys.has_value()) {
-      keys = hash_texture_source(obj, &tlut, false);
+      keys = hash_texture_source(src, &srcTlut, false);
     }
     handle = find_content_texture(keys->contentKey);
     if (!handle) {
       const size_t textureBytes = texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
       const size_t tlutBytes = tlut_source_size(tlut.numEntries);
       auto converted = gfx::convert_texture_palette(obj.format(), obj.width(), obj.height(), obj.mip_count(),
-                                                    {static_cast<const u8*>(obj.data), textureBytes}, tlut.format,
-                                                    tlut.numEntries, {static_cast<const u8*>(tlut.data), tlutBytes});
+                                                    {static_cast<const u8*>(src.data), textureBytes}, tlut.format,
+                                                    tlut.numEntries, {static_cast<const u8*>(srcTlut.data), tlutBytes});
       if (converted.data.empty()) {
         return {};
       }

@@ -36,6 +36,10 @@ bool failed() noexcept;
 // The first decode of a kept frame read `size` bytes of game memory at `data` (vertex
 // arrays, indexed matrix loads, textures, TLUTs): a replay may read them again.
 void note_read(const void* data, size_t size) noexcept;
+// Where to read [data, data + size) of game memory from: `data` itself, or on a replay, where
+// the game freed that memory after the commands here first read it, a copy of the bytes it held
+// (aurora_replay_set_freed), valid until the next replay.
+const void* source(const void* data, size_t size) noexcept;
 
 // A draw's vertex bytes as the FIFO holds them: on the first decode, records the
 // positions of a draw that has them in the stream (GX_DIRECT); on a replay, returns the

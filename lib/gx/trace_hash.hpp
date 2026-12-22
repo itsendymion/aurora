@@ -26,6 +26,8 @@
 namespace aurora::gx::trace_hash {
 extern bool g_stream;
 extern bool g_draws;
+extern bool g_unmerged; // AURORA_TRACE_DRAW_LIST: each draw stays its own (gfx/recording.cpp trace_draw)
+extern u64 g_frames;    // frames taken since the trace began
 
 // The stream: begin at the start of a decoded chunk, pointer/skip for fields inside it (by
 // offset from the chunk's start), end with the chunk offset reached.
@@ -40,6 +42,11 @@ u32 map_pointer(const void* host) noexcept;
 // Draws: a bind group's textures and samplers, keyed by its ref; then each sealed pass.
 void note_bind_group(u64 ref, u64 key) noexcept;
 u64 bind_group_key(u64 ref) noexcept;
+// Where in a pipeline's uniforms the texture coordinate scales lie (128 bytes of the last texture sizes the
+// game set), when its shader never reads them: only the indirect texture stages do (shader.cpp). ~0 when it does.
+void note_unread_scales(u64 pipeline, u32 at) noexcept;
+u32 unread_scales(u64 pipeline) noexcept;
+extern u32 g_scalesAt; // where the last uniforms filled have them (shader_info.cpp fill_uniform)
 void update_draws(const void* data, size_t size) noexcept;
 template <typename T>
 void update_draws(const T& value) noexcept {

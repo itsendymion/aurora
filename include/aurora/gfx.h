@@ -72,6 +72,10 @@ typedef uint32_t (*AuroraTraceMapper)(const void* host);
 void aurora_gx_trace_begin(AuroraTraceMapper mapper, bool stream, bool draws);
 void aurora_gx_trace_take(uint64_t* stream, uint64_t* draws);
 
+// The FIFO processor's thread, as the system numbers it (gettid: Linux and Android; 0 elsewhere
+// or before it runs), for a caller that chooses the cores the game's threads run on.
+int32_t aurora_fifo_thread_id();
+
 // Frame replay, for frame rates above the game's own (skies-eternal, decision 0019 fork
 // change; off by default, and nothing below runs until aurora_replay_enable(true)).
 //
@@ -196,6 +200,24 @@ void aurora_replay_end_tick();
 // size) (vertex arrays, indexed matrix loads, textures, TLUTs), so its replays would read
 // it again: a block the game freed during the tick matters only if this is true.
 bool aurora_replay_reads(const void* data, size_t size);
+// A block of game memory the game freed after the kept tick's stream read it: its bytes as
+// freed, and where in the stream it was freed (aurora_replay_position, called at the free).
+typedef struct {
+  const void* data;
+  const void* copy;
+  size_t size;
+  size_t position;
+} AuroraReplayFreed;
+// Where the kept tick's stream stands: past every command aurora has been handed. Taken when
+// the game frees a block, once aurora has processed the commands that read it. SIZE_MAX once
+// the tick is closed.
+size_t aurora_replay_position();
+// The blocks freed since the kept tick began that its stream read, in the order freed. Its
+// replays read each one's copy for the commands before its position, so a picture is right
+// whatever the game has put there since. The list is kept until the next call or the next
+// tick; the copies are the caller's and must stay until then. Without this a replay reads
+// what the memory holds now.
+void aurora_replay_set_freed(const AuroraReplayFreed* blocks, size_t count);
 // Something drew into the tick being kept by calling the renderer directly (aurora::gfx::
 // create_pass, resolve_pass, push_custom_draw: the port's padded texture copy) rather than
 // through the GX stream. A replay decodes only the stream, so it would miss that drawing

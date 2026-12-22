@@ -15,6 +15,11 @@
 
 #include <tracy/Tracy.hpp>
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace aurora::gx::fifo {
 namespace detail {
 uint8_t* sBufferData = nullptr;
@@ -123,9 +128,13 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
 }
 
 std::atomic<std::thread::id> sWorkerId{};
+std::atomic<int32_t> sWorkerSystemId{0};
 
 void worker_main(std::stop_token token) noexcept {
   sWorkerId.store(std::this_thread::get_id(), std::memory_order_release);
+#if defined(__linux__)
+  sWorkerSystemId.store(static_cast<int32_t>(syscall(SYS_gettid)), std::memory_order_release);
+#endif
   std::stop_callback wakeOnStop{token, wake_worker};
   while (true) {
     const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
@@ -203,6 +212,7 @@ void stop_worker() {
   }
   sWorkerThread.request_stop();
   sWorkerThread.join();
+  sWorkerSystemId.store(0, std::memory_order_release);
 }
 } // namespace
 
@@ -500,6 +510,10 @@ void drain() {
 
 const uint8_t* get_buffer_data() { return detail::sBufferData; }
 uint32_t get_buffer_size() { return detail::sBufferSize; }
+uint32_t published_size() noexcept {
+  const uint64_t published = sPublished.load(std::memory_order_relaxed);
+  return published > sStreamBase ? static_cast<uint32_t>(published - sStreamBase) : 0;
+}
 
 void clear_buffer() {
   const uint64_t processed = sProcessed.load(std::memory_order_acquire);
@@ -516,3 +530,7 @@ void clear_buffer() {
 }
 
 } // namespace aurora::gx::fifo
+
+extern "C" int32_t aurora_fifo_thread_id() {
+  return aurora::gx::fifo::sWorkerSystemId.load(std::memory_order_acquire);
+}

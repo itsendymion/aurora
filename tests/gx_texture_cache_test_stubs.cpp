@@ -138,4 +138,5 @@ std::string build_texture_replacement_name(const aurora::texture::TextureSourceK
 // Frame replay is off in these tests.
 namespace aurora::gx::replay {
 void note_read(const void*, size_t) noexcept {}
+const void* source(const void* data, size_t) noexcept { return data; }
 } // namespace aurora::gx::replay

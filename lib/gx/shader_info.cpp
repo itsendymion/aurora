@@ -1,6 +1,7 @@
 #include "shader_info.hpp"
 
 #include "../gfx/recording.hpp"
+#include "trace_hash.hpp"
 
 #include <cmath>
 
@@ -474,6 +475,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     fog.rangeK[2][3] = fog.rangeK[2][1];
     buf.append(fog);
   }
+  trace_hash::g_scalesAt = static_cast<u32>(buf.size());
   for (const auto& scale : g_gxState.texCoordScales) {
     buf.append(Vec4{static_cast<f32>(scale.scaleS) + 1.0f, static_cast<f32>(scale.scaleT) + 1.0f, 0.0f, 0.0f});
   }

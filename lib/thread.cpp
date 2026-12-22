@@ -151,6 +151,18 @@ std::optional<CacheDomain> find_cache_domain() {
   if (best.processors.empty()) {
     return std::nullopt;
   }
+#if defined(__ANDROID__)
+  // A phone's clusters are cores of different speeds, and where they share no cache (the
+  // Snapdragon 8 Elite: an L2 for its six slower cores, another for its two fast ones) the
+  // domain is whichever cluster this thread happened to start on: every thread was held to the
+  // slower cores, or could have been to the two fast ones alone. The cores are then the
+  // scheduler's to choose.
+  cpu_set_t all;
+  CPU_ZERO(&all);
+  if (!get_current_thread_affinity(all) || best.processors.size() < static_cast<size_t>(CPU_COUNT(&all))) {
+    return std::nullopt;
+  }
+#endif
   return best;
 }
 

@@ -129,6 +129,7 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
 gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
+void fill_uniform_bytes(ByteBuffer&, const ShaderInfo&) noexcept {}
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 } // namespace aurora::gx
 
@@ -234,6 +235,7 @@ void begin_offscreen(uint32_t width, uint32_t height) {
 }
 void end_offscreen() { testing::endOffscreenCount.fetch_add(1, std::memory_order_release); }
 bool is_offscreen() noexcept { return false; }
+void break_efb_pass() {}
 } // namespace aurora::gfx
 
 namespace aurora::gfx::depth_peek {
@@ -335,6 +337,7 @@ void append(const u8*, u32) noexcept {}
 bool replaying() noexcept { return false; }
 void fail(const char*) noexcept {}
 void note_read(const void*, size_t) noexcept {}
+const void* source(const void* data, size_t) noexcept { return data; }
 const u8* vertices(GXPrimitive, GXVtxFmt, u16, u32, const u8* data) noexcept { return data; }
 bool crossfade(Crossfade&) noexcept { return false; }
 void note_draw_textures() noexcept {}
@@ -347,6 +350,8 @@ void on_view(const float*) noexcept {}
 void on_task(u64) noexcept {}
 void before_uniform(GXPrimitive, GXVtxFmt, u16) noexcept {}
 void after_uniform() noexcept {}
+void before_uniform_probe(GXPrimitive, GXVtxFmt, u16) noexcept {}
+void after_uniform_probe() noexcept {}
 } // namespace aurora::gx::replay
 
 namespace aurora::gx::trace_2d {
@@ -356,6 +361,10 @@ void draw(GXPrimitive, GXVtxFmt, u16, u32, const u8*) noexcept {}
 
 namespace aurora::gx::trace_hash {
 bool g_stream = false;
+bool g_draws = false;
+bool g_unmerged = false;
+u32 g_scalesAt = ~0u;
+void note_unread_scales(u64, u32) noexcept {}
 void stream_begin(const u8*) noexcept {}
 void stream_pointer(size_t) noexcept {}
 void stream_skip(size_t, size_t) noexcept {}

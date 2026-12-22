@@ -7,11 +7,14 @@
 
 #include <absl/container/flat_hash_map.h>
 
+#include <cstdlib>
 #include <cstring>
 
 namespace aurora::gx::trace_hash {
 bool g_stream = false;
 bool g_draws = false;
+bool g_unmerged = false;
+u64 g_frames = 0;
 
 namespace {
 AuroraTraceMapper sMapper = nullptr;
@@ -96,6 +99,14 @@ u64 bind_group_key(u64 ref) noexcept {
   return it != sBindGroups.end() ? it->second : 1; // 1: a bind group the trace never saw built
 }
 
+u32 g_scalesAt = 0;
+static absl::flat_hash_map<u64, u32> sUnreadScales;
+void note_unread_scales(u64 pipeline, u32 at) noexcept { sUnreadScales[pipeline] = at; }
+u32 unread_scales(u64 pipeline) noexcept {
+  const auto it = sUnreadScales.find(pipeline);
+  return it != sUnreadScales.end() ? it->second : ~0u;
+}
+
 void update_draws(const void* data, size_t size) noexcept {
   if (size != 0) {
     sDraws.update(data, size);
@@ -109,6 +120,8 @@ void aurora_gx_trace_begin(AuroraTraceMapper mapper, bool stream, bool draws) {
   trace_hash::sMapper = mapper;
   trace_hash::g_stream = stream;
   trace_hash::g_draws = draws;
+  trace_hash::g_unmerged = draws && std::getenv("AURORA_TRACE_DRAW_LIST") != nullptr;
+  trace_hash::g_frames = 0;
   trace_hash::sStream = aurora::Hasher{};
   trace_hash::sDraws = aurora::Hasher{};
 }
@@ -122,6 +135,7 @@ void aurora_gx_trace_take(uint64_t* stream, uint64_t* draws) {
   }
   trace_hash::sStream = aurora::Hasher{};
   trace_hash::sDraws = aurora::Hasher{};
+  ++trace_hash::g_frames;
   // Every frame's first draw builds its bind groups again (fifo::end_frame clears the draw
   // cache), so the map need hold only this frame's.
   trace_hash::sBindGroups.clear();

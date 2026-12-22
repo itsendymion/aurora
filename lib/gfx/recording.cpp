@@ -22,8 +22,11 @@
 #endif
 #include "../window.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <optional>
@@ -575,6 +578,95 @@ void trace_range(const ByteBuffer& buffer, const T& range) {
   }
 }
 
+// AURORA_TRACE_DRAW_LIST=FILE, with the draw trace on: a 64-bit hash of each GX draw by itself, in order, in
+// the host's byte order, a frame's list begun by the word ~0 and the frame's number (from the trace's first).
+// AURORA_TRACE_DRAW_FRAMES=A-B[,C-D...] keeps to those frames. The hash leaves out the texture coordinate scales
+// of a draw whose shader does not read them (trace_hash::unread_scales): they are then only the sizes of the last
+// textures the game set, for whichever draw that was. Draws are then never merged (handle_draw), so a change
+// that leaves draws out must leave a list that the old one contains, in order (tools/regress/draw_list.py).
+void trace_draw(const FramePacket& frame, const gx::DrawData& d) {
+  if (!gx::trace_hash::g_unmerged) {
+    return;
+  }
+  static std::FILE* const file = std::fopen(std::getenv("AURORA_TRACE_DRAW_LIST"), "wb");
+  static const std::vector<std::pair<uint64_t, uint64_t>> ranges = [] {
+    std::vector<std::pair<uint64_t, uint64_t>> list;
+    const char* said = std::getenv("AURORA_TRACE_DRAW_FRAMES");
+    unsigned long long from = 0, to = 0;
+    for (; said != nullptr && std::sscanf(said, "%llu-%llu", &from, &to) == 2; said += *said == ',') {
+      list.emplace_back(from, to);
+      said += std::strcspn(said, ",");
+    }
+    if (list.empty()) {
+      list.emplace_back(0, ~0ull);
+    }
+    return list;
+  }();
+  static uint64_t held = ~0ull;
+  const uint64_t number = gx::trace_hash::g_frames;
+  if (file == nullptr || std::none_of(ranges.begin(), ranges.end(),
+                                      [number](const auto& r) { return number >= r.first && number <= r.second; })) {
+    return;
+  }
+  if (held != number) {
+    held = number;
+    const uint64_t head[2] = {~0ull, number};
+    std::fwrite(head, sizeof(head), 1, file);
+    std::fflush(file);
+  }
+  Hasher hash;
+  const auto bytes = [&hash](const ByteBuffer& buffer, const auto& at) {
+    hash.update(at.size);
+    if (at.size != 0 && static_cast<size_t>(at.offset) + at.size <= buffer.size()) {
+      hash.update(buffer.data() + at.offset, at.size);
+    }
+  };
+  hash.update(d.pipeline);
+  hash.update(gx::trace_hash::bind_group_key(d.bindGroups.textureBindGroup));
+  bytes(frame.verts, d.vertRange);
+  bytes(frame.indices, d.idxRange);
+  if (const u32 at = gx::trace_hash::unread_scales(d.pipeline); at == ~0u) {
+    bytes(frame.uniforms, d.uniformRange);
+  } else {
+    // All but the texture coordinate scales, which this draw's shader doesn't read.
+    constexpr u32 size = gx::MaxTexCoord * 16;
+    CHECK(at + size <= d.uniformRange.size, "texture coordinate scales past the uniforms");
+    hash.update(d.uniformRange.size);
+    hash.update(frame.uniforms.data() + d.uniformRange.offset, at);
+    hash.update(frame.uniforms.data() + d.uniformRange.offset + at + size, d.uniformRange.size - at - size);
+  }
+  hash.update(d.immediateData.currentPnMtx);
+  hash.update(d.vtxCount);
+  hash.update(d.indexCount);
+  hash.update(d.instanceCount);
+  hash.update(d.dstAlpha);
+  const uint64_t value = hash.digest() & ~(1ull << 63); // never the frame mark
+  static std::FILE* const parts =
+      std::getenv("AURORA_TRACE_DRAW_PARTS") ? std::fopen(std::getenv("AURORA_TRACE_DRAW_PARTS"), "w") : nullptr;
+  if (parts != nullptr) {
+    const auto part = [](const ByteBuffer& buffer, const auto& at) {
+      Hasher h;
+      if (at.size != 0 && static_cast<size_t>(at.offset) + at.size <= buffer.size()) {
+        h.update(buffer.data() + at.offset, at.size);
+      }
+      return static_cast<unsigned long long>(h.digest());
+    };
+    std::fprintf(parts, "%llu %016llx %llx %llx %016llx %016llx %u %u %u %u %u %d ",
+                 static_cast<unsigned long long>(number), static_cast<unsigned long long>(value),
+                 static_cast<unsigned long long>(d.pipeline),
+                 static_cast<unsigned long long>(gx::trace_hash::bind_group_key(d.bindGroups.textureBindGroup)),
+                 part(frame.verts, d.vertRange), part(frame.indices, d.idxRange),
+                 static_cast<unsigned>(d.immediateData.currentPnMtx), d.vtxCount, d.indexCount, d.instanceCount,
+                 d.dstAlpha, static_cast<int>(gx::trace_hash::unread_scales(d.pipeline)));
+    for (size_t i = 0; i < d.uniformRange.size; ++i) {
+      std::fprintf(parts, "%02x", frame.uniforms.data()[d.uniformRange.offset + i]);
+    }
+    std::fputc('\n', parts);
+    std::fflush(parts);
+  }
+  std::fwrite(&value, sizeof(value), 1, file);
+}
+
 void trace_pass(const FramePacket& frame, const RenderPass& pass) {
   using namespace gx::trace_hash;
   update_draws(0x50415353u); // "PASS"
@@ -631,6 +723,7 @@ void trace_pass(const FramePacket& frame, const RenderPass& pass) {
       if (draw.encoder == encode_draw<gx::render, gx::DrawData>) {
         auto payload = draw.payload;
         const auto& d = inline_payload<gx::DrawData>(payload.data());
+        trace_draw(frame, d);
         update_draws(u8{1});
         update_draws(d.pipeline);
         update_draws(bind_group_key(d.bindGroups.textureBindGroup));

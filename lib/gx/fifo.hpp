@@ -136,6 +136,8 @@ void drain();
 // Internal buffer inspection
 const uint8_t* get_buffer_data();
 uint32_t get_buffer_size();
+// How much of the buffer is published (whole commands, which the worker may have processed).
+uint32_t published_size() noexcept;
 void clear_buffer();
 
 } // namespace aurora::gx::fifo
