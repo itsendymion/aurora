@@ -127,6 +127,12 @@ extern "C" {
  */
 #define GX_AURORA_BREAK_PASS 0x0053
 
+/**
+ * Frame replay (aurora_replay_name): the draws that follow are the pieces of one thing the game has a
+ * name for. Followed by a u64, the name (0: none), and a u32, which part of it they are. Changes nothing drawn; only the replay reads it.
+ */
+#define GX_AURORA_REPLAY_NAME 0x0054
+
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
 

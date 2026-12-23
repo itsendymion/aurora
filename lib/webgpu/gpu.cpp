@@ -5,12 +5,15 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_video.h>
 #include <aurora/aurora.h>
 #include <aurora/webgpu.hpp>
 #include <aurora/gfx.h>
@@ -753,8 +756,35 @@ static wgpu::BackendType to_wgpu_backend(AuroraBackend backend) {
   }
 }
 
+#if defined(SDL_PLATFORM_ANDROID)
+// The ANativeWindow g_surface was made from. g_surface keeps a reference to it, so while g_surface lives no new
+// window can have the same address.
+static void* g_surfaceNativeWindow = nullptr;
+
+static void* current_native_window() noexcept {
+  SDL_Window* window = window::get_sdl_window();
+  return window == nullptr ? nullptr
+                           : SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                                    SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+}
+#endif
+
 static void release_surface_locked() noexcept { g_surface = {}; }
 
+bool is_surface_current() noexcept {
+  if (!g_surface) {
+    return false;
+  }
+#if defined(SDL_PLATFORM_ANDROID)
+  // Android destroys the window's surface and makes another when the screen wakes or turns.
+  return window::is_surface_ready() && current_native_window() == g_surfaceNativeWindow;
+#else
+  return true;
+#endif
+}
+
+// On Android, call with a SurfaceLock under which window::is_surface_ready() was true: once the surface is destroyed,
+// SDL's window property still points at the ANativeWindow it released.
 static bool create_surface() {
   SDL_Window* window = window::get_sdl_window();
   if (window == nullptr) {
@@ -763,6 +793,9 @@ static bool create_surface() {
   }
   window::SurfaceLock surfaceLock;
   release_surface_locked();
+#if defined(SDL_PLATFORM_ANDROID)
+  g_surfaceNativeWindow = current_native_window();
+#endif
   g_surface = create_window_surface(g_instance, window, "Surface");
   if (!g_surface) {
     Log.error("Failed to create surface");
@@ -811,6 +844,14 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   g_dawnInstance->EnableBackendValidation(backend != WGPUBackendType::D3D12);
 #endif
 
+#if defined(SDL_PLATFORM_ANDROID)
+  // Android can take the surface away at any moment, and does when the game starts as the screen wakes: it starts in
+  // portrait, then turns. Hold the surface until the swapchain is configured, or this backend looks unusable.
+  std::optional<window::SurfaceLock> surfaceLock;
+  if (!window::wait_and_lock_surface(surfaceLock)) {
+    return false;
+  }
+#endif
   if (!create_surface()) {
     return false;
   }
@@ -1144,7 +1185,12 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   surfaceConfiguration.device = g_device;
   {
     window::SurfaceLock surfaceLock;
-    g_surface.Configure(&surfaceConfiguration);
+    if (is_surface_current()) {
+      g_surface.Configure(&surfaceConfiguration);
+    } else {
+      // Configuring a surface Android has destroyed is a fatal error; begin_frame makes one for the new window.
+      release_surface_locked();
+    }
   }
   g_frameBuffer = create_render_texture(width, height, true);
   g_frameBufferResolved = create_render_texture(width, height, false);
@@ -1160,15 +1206,15 @@ bool refresh_surface(bool recreate) {
   if (!g_instance || !g_device) {
     return false;
   }
-  if (!window::is_presentable()) {
-    {
-      window::SurfaceLock surfaceLock;
+  {
+    window::SurfaceLock surfaceLock;
+    if (!window::is_presentable()) {
       release_surface_locked();
+      return false;
     }
-    return false;
-  }
-  if ((!g_surface || recreate) && !create_surface()) {
-    return false;
+    if ((!is_surface_current() || recreate) && !create_surface()) {
+      return false;
+    }
   }
   uint32_t width = g_graphicsConfig.surfaceConfiguration.width;
   uint32_t height = g_graphicsConfig.surfaceConfiguration.height;

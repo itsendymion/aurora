@@ -172,6 +172,13 @@ void aurora_replay_view(const float* view);
 // aurora_replay_task, while a tick is kept: the task whose draws follow (any non-zero id the
 // caller chooses; 0 none), until the next call.
 void aurora_replay_task(uint64_t task);
+// aurora_replay_name, while a tick is kept: the draws that follow are pieces of one thing, in an order of
+// their own that does not change, until the next call; 0: of nothing named. The caller gives a thing the same
+// name (any non-zero id) in every tick it lives, and never to another; a thing drawn in several goes, in any
+// order, has a part number for each. Those that write no depth pair with the same piece of that thing in the
+// previous tick, all of them or none, and with none when it was not there; the rest, and all of a thing with a
+// part said twice in a tick or whose pieces changed, pair as unnamed draws do.
+void aurora_replay_name(uint64_t name, uint32_t part);
 // For the kept tick's replays (cleared when the next tick begins): leave out a task's draws,
 // or draw them moved by `world` (3x4 row major, applied in world space before the camera;
 // null stops). Only draws under a view can move.

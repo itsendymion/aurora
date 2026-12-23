@@ -64,6 +64,9 @@ extern bool g_dualSourceBlendingSupported;
 
 bool initialize(AuroraBackend backend, bool allowCpu);
 void shutdown();
+// Whether g_surface exists and, on Android, was made from the window's surface of now. Hold a window::SurfaceLock for
+// the answer to stay true.
+bool is_surface_current() noexcept;
 void release_surface() noexcept;
 bool refresh_surface(bool recreate = true);
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight, bool force = false);

@@ -1623,6 +1623,12 @@ void handle_aurora(ByteReader& reader) noexcept {
   } else if (subCmd == GX_AURORA_REPLAY_TASK) {
     trace_hash::stream_pointer(reader.offset());
     replay::on_task(reader.read<u64>());
+  } else if (subCmd == GX_AURORA_REPLAY_NAME) {
+    // Left out of the stream's hash whole, opcode and all: it is no part of what the game drew.
+    constexpr size_t opcode = sizeof(u8) + sizeof(u16);
+    trace_hash::stream_skip(reader.offset() - opcode, opcode + sizeof(u64) + sizeof(u32));
+    const u64 name = reader.read<u64>();
+    replay::on_name(name, reader.read<u32>());
   } else if (subCmd == GX_AURORA_BREAK_PASS) {
     gfx::break_efb_pass();
   } else if (subCmd == GX_AURORA_SET_BACKDROP_HINT) {

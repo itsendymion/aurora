@@ -114,6 +114,8 @@ struct DrawKey {
   }
 };
 
+constexpr u32 PartShift = 12; // of DrawRecord::part: a list draws fewer than 4,096 pieces
+
 struct DrawRecord {
   DrawKey key;
   u32 posOffset = 0; // within a vertex
@@ -128,6 +130,8 @@ struct DrawRecord {
   bool identity = false; // drawn with the identity (positions already in view space)
   bool inWorld = false; // set when the tick closes (camera=1): its positions are in sWorldPositions
   bool world = false; // ... and it blends with its match there
+  u64 name = 0;       // the name of what it is a piece of (aurora_replay_name), 0 none
+  u32 part = 0;       // which of that thing's draws it is
   u64 posHash = 0;   // its positions' values: a draw that did not move has the same
   u32 raw = 0;       // first byte of its vertices in sRaw (or sPrevRaw)
   u8 clrCount = 0;   // colours in the stream (GX_DIRECT), 0 to 2
@@ -278,6 +282,12 @@ struct Tunables {
   // 0 keeps the pairs as found; otherwise two pairs of alike draws whose textures crossed (each
   // paired with the other's texture) swap partners when that costs no distance (match_draws).
   float texSwap = 1.f;
+  // 0 leaves draws the game named (aurora_replay_name) to the pair the other passes find;
+  // otherwise such a draw pairs with the previous tick's of its name, or with none (match_draws).
+  float byName = 1.f;
+  // 1 logs, each tick, how many draws of named things were paired with another thing's (the replay suite's
+  // check: tools/regress of skies-eternal). It counts with byName 0 as well.
+  float crossed = 0.f;
   // 0 pairs draws whatever their material; otherwise only draws with the same number of TEV
   // stages and the same blending (additive or not) pair (match_draws).
   float sameMaterial = 1.f;
@@ -289,6 +299,9 @@ struct Tunables {
   // 0 judges whether a pair is near enough as drawn only; otherwise also with the camera's move
   // taken out (match_draws). The cut test judges as drawn either way.
   float farCamera = 1.f;
+  // 0 leaves the rows of a surface drawn a row at a time to pair one by one; otherwise they pair
+  // together, in order, or not at all (match_draws).
+  float sheets = 1.f;
   // 0 lets each strip that turned as a rigid body turn along its own arc; otherwise strips that
   // share a vertex in both ticks and would part it half way blend straight (settle_seams).
   float seams = 1.f;
@@ -473,6 +486,8 @@ std::vector<std::array<float, 2>> sScreenMoves;
 std::vector<std::array<float, 2>> sPrevScreenMoves;
 s32 sView = -1;                 // the view the decode is under (index in sViews), -1 none
 u64 sTask = 0;                  // the task whose draws the decode is in, 0 none
+u64 sName = 0;                  // the name of what the decode is drawing (aurora_replay_name), 0 none
+u32 sNamePart = 0;              // the next of its draws
 absl::flat_hash_map<u64, u32> sTaskDraws; // draws each task made in the tick kept (or last closed)
 absl::flat_hash_set<u64> sHidden;         // tasks whose draws this tick's replays leave out
 absl::flat_hash_map<u64, Affine> sMoves;  // tasks whose draws this tick's replays move (world space)
@@ -518,6 +533,7 @@ std::vector<WorldMatrices> sPrevWorldRecords; // by the previous tick's
 bool sWrittenView = false;               // the last view command written in the kept tick ...
 std::array<float, 12> sWrittenViewMatrix{}; // ... and its matrix
 u64 sWrittenTask = 0;                    // the last task command written in the kept tick
+u64 sWrittenName = 0;                    // ... and the last name command
 u32 sTickDrawsInTask = 0;    // draws of the tick being kept made inside a task
 u32 sTickDrawsUnderView = 0; // ... and under a view
 
@@ -1594,6 +1610,12 @@ bool surely_small_turn(const double m[3][3], double angle) noexcept {
 // through `pivot`, and a slide along it, which a picture blends by angle.
 void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
   cur.rigid = false;
+  if (sTunables.byName != 0.f && cur.name != 0 && (cur.part >> PartShift) != 0) {
+    // A strip of a thing drawn in several (a blade's trail) goes straight: when the three at the tip turned
+    // 117 degrees along an arc and the rest went straight, the trail tore between them (the sirens route, tick
+    // 17889). settle_seams does not see it: these are drawn through a matrix.
+    return;
+  }
   const u32 n = cur.key.vtxCount;
   if (sTunables.rigid <= 0.f || n < 3) {
     return;
@@ -2134,6 +2156,70 @@ private:
 };
 Workers sWorkers;
 
+// The draws of each name in a tick, in the order of their parts; empty for a name with a part said twice.
+absl::flat_hash_map<u64, std::vector<u32>> named_draws(const std::vector<DrawRecord>& draws) {
+  absl::flat_hash_map<u64, std::vector<u32>> named;
+  for (size_t i = 0; i < draws.size(); ++i) {
+    if (draws[i].name != 0) {
+      named[draws[i].name].push_back(static_cast<u32>(i));
+    }
+  }
+  for (auto& [name, list] : named) {
+    std::sort(list.begin(), list.end(), [&](u32 a, u32 b) { return draws[a].part < draws[b].part; });
+    if (std::adjacent_find(list.begin(), list.end(),
+                           [&](u32 a, u32 b) { return draws[a].part == draws[b].part; }) != list.end()) {
+      list.clear();
+    }
+  }
+  return named;
+}
+
+// A surface drawn a row at a time (match_draws): draws next to each other in the order, alike in
+// everything, each of whose first edge is the last one's second, vertex for vertex.
+struct Sheet {
+  u32 first = 0;
+  u32 rows = 0;
+};
+
+std::vector<Sheet> find_sheets(const std::vector<DrawRecord>& draws, const std::vector<float>& positions) {
+  constexpr u32 FewestRows = 3;
+  constexpr u32 FewestVertices = 8; // a quad's edge is two points, which a model's strips share too
+  const auto next_row = [&](const DrawRecord& a, const DrawRecord& b) {
+    const u32 count = a.key.vtxCount;
+    if (count < FewestVertices || !(a.key == b.key) || a.view < 0 || a.view != b.view || a.posCount != 3 ||
+        b.posCount != 3 || a.texHash != b.texHash || a.radius <= 0.f || b.radius <= 0.f || a.posHash == b.posHash) {
+      return false;
+    }
+    // The vertices go to and fro between a row's two edges, so the next row's edge is this one's one
+    // vertex on, or one back when they start on the other edge; or the same from its far end, when it
+    // is drawn the other way (the bent picture's first row).
+    const float* p = &positions[a.first];
+    const float* q = &positions[b.first];
+    const auto same = [&](u32 v, u32 w) { return std::memcmp(p + v * 3, q + w * 3, sizeof(float) * 3) == 0; };
+    std::array<u32, 5> shared{};
+    for (u32 v = 0; v < count; ++v) {
+      shared[0] += v + 1 < count && same(v + 1, v);
+      shared[1] += v + 1 < count && same(v, v + 1);
+      shared[2] += same(v, count - 1 - v);
+      shared[3] += v + 1 < count && same(v, count - 2 - v);
+      shared[4] += v > 0 && same(v, count - v);
+    }
+    return *std::max_element(shared.begin(), shared.end()) >= (count - 1) / 2;
+  };
+  std::vector<Sheet> found;
+  for (u32 i = 0; i < draws.size();) {
+    u32 end = i + 1;
+    while (end < draws.size() && next_row(draws[end - 1], draws[end])) {
+      ++end;
+    }
+    if (end - i >= FewestRows) {
+      found.push_back({i, end - i});
+    }
+    i = end;
+  }
+  return found;
+}
+
 void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Affine>>& moves) noexcept {
   const size_t n = sDraws.size();
   const size_t m = sPrevDraws.size();
@@ -2456,6 +2542,95 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
     }
   }
   sStats.drawsWorldStill = worldStill;
+  // Then surfaces drawn a row at a time, each whole. The rows are alike in everything but place,
+  // and where the surface bends or slides by more than a row's height in a tick, a row's nearest
+  // is another row: the picture a battle starts with bent toward the camera (24 rows, 20 units
+  // apart, moving 100 to 220 a tick; the opening, ticks 8857 to 8862) paired each row with one up
+  // to four away and left the outer ones without, and between ticks they lay across each other
+  // with black between. Their order tells them apart. So a sheet pairs row by row with the
+  // previous tick's of the same key, place among those and number of rows; if a row is neither near
+  // enough for any pair nor within its own size of its last place, none is blended, since rows drawn
+  // apart are a torn surface.
+  // Only where their order is the clear answer: a sheet some of whose rows are paired otherwise
+  // already, or that fits better with every row some rows on (a grid that steps along under the
+  // camera, a wheel of alike wedges that turned by more than half of one), is left to the runs. In
+  // the battle's bent picture the order fits best on every tick, if by 2% at its fastest.
+  std::vector<char> inSheet(n, 0); // 1 paired, 2 drawn as the tick has it
+  if (sTunables.sheets != 0.f) {
+    absl::flat_hash_map<DrawKey, std::array<std::vector<Sheet>, 2>> byKey; // before, now
+    const auto now = find_sheets(sDraws, sPositions);
+    if (!now.empty()) {
+      for (const auto& s : find_sheets(sPrevDraws, sPrevPositions)) {
+        byKey[sPrevDraws[s.first].key][0].push_back(s);
+      }
+      for (const auto& s : now) {
+        byKey[sDraws[s.first].key][1].push_back(s);
+      }
+    }
+    for (const auto& [key, sheets] : byKey) {
+      if (sheets[0].size() != sheets[1].size()) {
+        continue;
+      }
+      for (size_t k = 0; k < sheets[1].size(); ++k) {
+        const auto& p = sheets[0][k];
+        const auto& r = sheets[1][k];
+        if (p.rows != r.rows) {
+          continue;
+        }
+        const auto moved2 = [&](u32 before, u32 at) {
+          const auto& a = sPrevDraws[p.first + before];
+          const auto& b = sDraws[r.first + at];
+          return std::min(draw_distance2(a, b), moved_out2(a, b));
+        };
+        bool free = true;
+        bool near = true;
+        for (u32 row = 0; row < r.rows; ++row) {
+          const auto& a = sPrevDraws[p.first + row];
+          const auto& b = sDraws[r.first + row];
+          const s32 taken = pair[r.first + row];
+          free = free && may_pair(a, b) &&
+                 (taken < 0 ? !used[p.first + row] : taken == static_cast<s32>(p.first + row));
+          const float big = std::max(a.radius, b.radius);
+          near = near && (close(a, b) ||
+                          (moved2(row, row) <= big * big && std::min(a.radius, b.radius) >= 0.5f * big));
+        }
+        // The rows' moves with each row's partner `shift` rows on, over the rows that have one,
+        // against the same rows' own. Where any shift fits better the order does not say which row
+        // is which: a wheel that turned by about a wedge, a grid that slid by about a row.
+        double best = std::numeric_limits<double>::infinity();
+        const s32 rows = static_cast<s32>(r.rows);
+        for (s32 shift = 2 - rows; shift <= rows - 2 && free; ++shift) {
+          const s32 from = std::max(0, -shift);
+          const s32 to = rows - std::max(0, shift);
+          if (shift == 0) {
+            continue;
+          }
+          double own = 0.0;
+          double other = 0.0;
+          for (s32 row = from; row < to; ++row) {
+            own += moved2(static_cast<u32>(row), static_cast<u32>(row));
+            other += moved2(static_cast<u32>(row + shift), static_cast<u32>(row));
+          }
+          best = std::min(best, own > 0.0 ? other / own : std::numeric_limits<double>::infinity());
+        }
+        const bool shifted = best < 1.0;
+        if (sTunables.debug != 0.f) {
+          Log.info("  a surface of {} rows from {} (prev {}): {} (a shift's fit {:.2f} of its own)", r.rows, r.first,
+                   p.first, !free ? "left to the runs" : shifted ? "shifted, left to the runs" : near ? "paired" : "moved too far",
+                   best);
+        }
+        if (!free || shifted) {
+          continue;
+        }
+        for (u32 row = 0; row < r.rows; ++row) {
+          if (pair[r.first + row] < 0) {
+            take(r.first + row, p.first + row);
+          }
+          inSheet[r.first + row] = near ? 1 : 2;
+        }
+      }
+    }
+  }
   // Anchors: keys found exactly once in each tick.
   absl::flat_hash_map<DrawKey, std::pair<s32, s32>> counts; // key -> (index or -2 if repeated) in cur, prev
   for (size_t i = 0; i < n; ++i) {
@@ -2808,6 +2983,7 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   // it leaves is under half the window's spread) is a model turned round, and the window's
   // draws are drawn as the tick has them. Animation alone (a far soldier's swing, session 31,
   // tick 897) moves its strips as far against their spread but fits no such turn.
+  const std::vector<s32> beforeTurns = pair;
   if (sTunables.snapTurn != 0.f) {
     constexpr ptrdiff_t half = 12;
     std::vector<std::array<float, 3>> before(n);
@@ -3122,6 +3298,11 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       Log.info("{} draws of a model that turned round are drawn as the tick has them", snapped);
     }
   }
+  for (size_t i = 0; i < n; ++i) {
+    if (inSheet[i] == 2) {
+      pair[i] = -1;
+    }
+  }
   if (sTunables.screenPairs != 0.f) {
     absl::flat_hash_map<std::pair<u64, u64>, std::pair<u32, u32>> glyphs; // (uv, textures): count now, before
     const auto glyph = [](const DrawRecord& d) { return std::pair<u64, u64>{d.key.uvHash, d.texHash}; };
@@ -3392,6 +3573,74 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   if (sTunables.debug != 0.f && texSwapped != 0) {
     Log.info("  {} pairs of draws swapped partners for their textures", texSwapped);
   }
+  // Last, the draws the game says are a piece of one thing (aurora_replay_name): each pairs with the same
+  // piece of that thing in the previous tick, or, when the thing was not there, with nothing. No order and
+  // no distance tells alike pieces apart: puffs, rings and lights come and go in the middle of a list, pass
+  // each other in depth, and the wedges of a glow that spins each lie nearer their neighbour's last place
+  // than their own (session 37, ticks 43698 and 43745). A thing whose pieces are not the ones it had, or
+  // whose name was said twice, keeps the pairs found above, as every draw with no name does; none of those
+  // passes sees a name, so naming one thing changes no other's pair.
+  const std::vector<s32> unnamed = pair; // what the cut test judges by
+  if (sTunables.byName != 0.f) {
+    const auto now = named_draws(sDraws);
+    if (!now.empty()) {
+      const auto before = named_draws(sPrevDraws);
+      for (const auto& [name, list] : now) {
+        const auto was = before.find(name);
+        if (list.empty() || (was != before.end() && was->second.size() != list.size())) {
+          continue; // said twice, or now or then
+        }
+        if (was == before.end()) {
+          for (const u32 i : list) {
+            pair[i] = -1;
+          }
+          continue;
+        }
+        const auto& then = was->second;
+        const auto same_piece = [&](size_t k) {
+          const auto& p = sPrevDraws[then[k]];
+          const auto& r = sDraws[list[k]];
+          return p.part == r.part && shape(p.key) == shape(r.key) && p.stages == r.stages && p.additive == r.additive;
+        };
+        bool same = true;
+        for (size_t k = 0; k < list.size() && same; ++k) {
+          same = same_piece(k);
+        }
+        if (!same) {
+          continue;
+        }
+        // Whole or not at all, by most of its pieces: one left where the tick has it would hang apart from the
+        // rest. Against it count a piece too far from its last place, and one whose own pair was found to have
+        // turned round.
+        size_t good = 0;
+        for (size_t k = 0; k < list.size(); ++k) {
+          const u32 i = list[k];
+          const bool turned = beforeTurns[i] == static_cast<s32>(then[k]) && unnamed[i] < 0;
+          good += !turned && close(sPrevDraws[then[k]], sDraws[i]);
+        }
+        for (size_t k = 0; k < list.size(); ++k) {
+          pair[list[k]] = good * 2 >= list.size() ? static_cast<s32>(then[k]) : -1;
+        }
+      }
+    }
+  }
+  if (sTunables.crossed != 0.f) {
+    u32 named = 0;
+    u32 wrong = 0;
+    const auto now = named_draws(sDraws);
+    const auto before = named_draws(sPrevDraws);
+    for (const auto& [name, list] : now) {
+      const auto was = before.find(name);
+      if (was != before.end() && was->second.size() != list.size()) {
+        continue; // said twice then, or its pieces changed: paired as unnamed draws are
+      }
+      named += static_cast<u32>(list.size());
+      for (const u32 i : list) {
+        wrong += pair[i] >= 0 && (sPrevDraws[pair[i]].name != name || sPrevDraws[pair[i]].part != sDraws[i].part);
+      }
+    }
+    Log.info("named draws: {} of {} paired with another thing's", wrong, named);
+  }
   u32 drawsMatched = 0;
   u32 drawsRigid = 0;
   u32 uvCounts[5] = {};
@@ -3490,9 +3739,17 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   sStillPaired = stillPaired;
   sStats.draws = static_cast<u32>(n);
   // Pairs near only with the camera's move out count as too far for the cut test, as before.
+  // It goes by the pairs found without names: a cut is a cut whether or not the game names things.
+  // A surface's rows that moved far together say nothing of the camera, either way.
   u32 farAsDrawn = 0;
+  drawsMatched = 0;
   for (size_t i = 0; i < n; ++i) {
-    if (pair[i] >= 0 && !draw_close_enough(sPrevDraws[pair[i]], sDraws[i])) {
+    drawsMatched += unnamed[i] >= 0;
+    if (unnamed[i] >= 0 && !draw_close_enough(sPrevDraws[unnamed[i]], sDraws[i])) {
+      if (inSheet[i] != 0) {
+        --drawsMatched;
+        continue;
+      }
       ++farAsDrawn;
     }
   }
@@ -4576,6 +4833,7 @@ void decode(const std::vector<u8>& bytes) noexcept {
   size_t offset = 0;
   sView = -1;
   sTask = 0;
+  sName = 0;
   sFreedNext = 0;
   sStitched.clear();
   for (const auto& mark : sMarks) {
@@ -4703,6 +4961,14 @@ void on_task(u64 task) noexcept {
   if (sReplaying && sPlacing) {
     g_gxState.dirty |= DirtyUniform;
   }
+}
+
+void on_name(u64 name, u32 part) noexcept {
+  if (!sRecording) {
+    return;
+  }
+  sName = name;
+  sNamePart = part << PartShift;
 }
 
 namespace {
@@ -4984,6 +5250,14 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
       probe.identity = std::memcmp(&m, identity, sizeof(identity)) == 0;
     }
     sRaw.insert(sRaw.end(), data, data + static_cast<size_t>(vtxCount) * vtxSize);
+    if (sName != 0) {
+      // Only what is laid over the picture. A solid thing's piece pairs as before, but keeps its number.
+      const u32 part = sNamePart++;
+      if (!g_gxState.depthUpdate) {
+        probe.name = sName;
+        probe.part = part;
+      }
+    }
     sDraws.push_back(probe);
     sTexturesPending = true;
     return data;
@@ -5573,6 +5847,106 @@ void after_uniform() noexcept {
   sSwapped = 0;
 }
 
+namespace testing {
+
+// The pairs of the two ticks set, and everything put back.
+static std::vector<s32> pairs_found(const Tunables& was, Moved* moved = nullptr) {
+  // A camera that stands still.
+  const std::vector<std::optional<Affine>> moves{
+      Affine{Vec4<float>{1.f, 0.f, 0.f, 0.f}, Vec4<float>{0.f, 1.f, 0.f, 0.f}, Vec4<float>{0.f, 0.f, 1.f, 0.f}}};
+  u32 matched = 0;
+  u32 rejected = 0;
+  match_draws(matched, rejected, moves);
+  if (moved != nullptr) {
+    *moved = {matched, rejected};
+  }
+  std::vector<s32> pairs;
+  for (const auto& d : sDraws) {
+    pairs.push_back(d.match);
+  }
+  sDraws.clear();
+  sPrevDraws.clear();
+  sPositions.clear();
+  sPrevPositions.clear();
+  sTunables = was;
+  return pairs;
+}
+
+std::vector<s32> pair_draws(std::span<const Draw> previous, std::span<const Draw> current, bool names, Moved* moved) {
+  const Tunables was = sTunables;
+  sTunables = Tunables{};
+  sTunables.byName = names ? 1.f : 0.f;
+  const auto fill = [](std::span<const Draw> from, std::vector<DrawRecord>& to, std::vector<float>& positions) {
+    to.clear();
+    positions.clear();
+    for (const auto& d : from) {
+      DrawRecord r;
+      r.key.vtxCount = 4;
+      r.key.uvHash = d.model;
+      r.posCount = 3;
+      r.first = static_cast<u32>(positions.size());
+      r.radius = d.radius;
+      r.view = 0;
+      r.name = d.name;
+      r.part = d.part;
+      r.identity = true;
+      r.stages = 1;
+      r.additive = d.additive;
+      const float s = d.radius / std::sqrt(2.f);
+      if (d.corners != decltype(d.corners){}) {
+        for (const auto& c : d.corners) {
+          positions.insert(positions.end(), c.begin(), c.end());
+        }
+      } else {
+        for (const auto& [x, y] : {std::pair{-s, -s}, {s, -s}, {-s, s}, {s, s}}) {
+          positions.insert(positions.end(), {d.at[0] + x, d.at[1] + y, d.at[2]});
+        }
+      }
+      std::copy(std::begin(d.at), std::end(d.at), r.centroid);
+      r.posHash = fnv(0xCBF29CE484222325ull, &positions[r.first], (positions.size() - r.first) * sizeof(float));
+      to.push_back(r);
+    }
+  };
+  fill(previous, sPrevDraws, sPrevPositions);
+  fill(current, sDraws, sPositions);
+  return pairs_found(was, moved);
+}
+
+std::vector<s32> pair_rows(std::span<const Row> previous, std::span<const Row> current, bool sheets) {
+  const Tunables was = sTunables;
+  sTunables = Tunables{};
+  sTunables.sheets = sheets ? 1.f : 0.f;
+  const auto fill = [](std::span<const Row> from, std::vector<DrawRecord>& to, std::vector<float>& positions) {
+    to.clear();
+    positions.clear();
+    for (const auto& row : from) {
+      DrawRecord r;
+      r.key.vtxCount = static_cast<u32>(row.size());
+      r.posCount = 3;
+      r.first = static_cast<u32>(positions.size());
+      r.view = 0;
+      r.identity = true;
+      r.stages = 1;
+      for (const auto& at : row) {
+        positions.insert(positions.end(), at.begin(), at.end());
+        for (int c = 0; c < 3; ++c) {
+          r.centroid[c] += at[c] / static_cast<float>(row.size());
+        }
+      }
+      for (const auto& at : row) {
+        r.radius = std::max(r.radius, std::hypot(at[0] - r.centroid[0], at[1] - r.centroid[1], at[2] - r.centroid[2]));
+      }
+      r.posHash = fnv(0xCBF29CE484222325ull, row.data(), row.size() * sizeof(row[0]));
+      to.push_back(r);
+    }
+  };
+  fill(previous, sPrevDraws, sPrevPositions);
+  fill(current, sDraws, sPositions);
+  return pairs_found(was);
+}
+
+} // namespace testing
+
 } // namespace aurora::gx::replay
 
 using namespace aurora::gx;
@@ -5675,6 +6049,7 @@ void aurora_replay_begin_tick() {
   sRelInvertible.clear();
   sView = -1;
   sTask = 0;
+  sName = 0;
   sTaskDraws.clear();
   sHidden.clear();
   sMoves.clear();
@@ -5682,6 +6057,7 @@ void aurora_replay_begin_tick() {
   sTickDrawsUnderView = 0;
   sWrittenView = false;
   sWrittenTask = 0;
+  sWrittenName = 0;
   sDrawIndex = 0;
   sUvUnpaired = 0;
   sCurrentByHash.clear();
@@ -5823,6 +6199,18 @@ void aurora_replay_task(uint64_t task) {
   sWrittenTask = task;
 }
 
+void aurora_replay_name(uint64_t name, uint32_t part) {
+  // Said again for each thing, the same name too: two of one name and part in a tick are no name (match_draws).
+  if (!sCapturing || fifo::in_display_list() || (name == 0 && sWrittenName == 0)) {
+    return;
+  }
+  fifo::write_u8(GX_AURORA);
+  fifo::write_u16(GX_AURORA_REPLAY_NAME);
+  fifo::write_u64(name);
+  fifo::write_u32(part);
+  sWrittenName = name;
+}
+
 void aurora_replay_hide_task(uint64_t task, bool hidden) {
   if (task == 0) {
     return;
@@ -5951,12 +6339,18 @@ bool aurora_replay_set_tunable(const char* name, float value) {
     sTunables.worldJumpRadius = value;
   } else if (n == "samematerial") {
     sTunables.sameMaterial = value;
+  } else if (n == "byname") {
+    sTunables.byName = value;
+  } else if (n == "crossed") {
+    sTunables.crossed = value;
   } else if (n == "texswap") {
     sTunables.texSwap = value;
   } else if (n == "runmotion") {
     sTunables.runMotion = value;
   } else if (n == "farcamera") {
     sTunables.farCamera = value;
+  } else if (n == "sheets") {
+    sTunables.sheets = value;
   } else if (n == "seams") {
     sTunables.seams = value;
   } else if (n == "runfromstill") {

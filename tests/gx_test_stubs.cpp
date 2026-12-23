@@ -348,6 +348,7 @@ const void* array_bytes(GXAttr, GXVtxFmt, AttrArray& array, u32& size) noexcept 
 }
 void on_view(const float*) noexcept {}
 void on_task(u64) noexcept {}
+void on_name(u64, u32) noexcept {}
 void before_uniform(GXPrimitive, GXVtxFmt, u16) noexcept {}
 void after_uniform() noexcept {}
 void before_uniform_probe(GXPrimitive, GXVtxFmt, u16) noexcept {}

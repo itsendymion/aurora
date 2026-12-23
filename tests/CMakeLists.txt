@@ -186,6 +186,40 @@ if (AURORA_ENABLE_GX)
   aurora_copy_runtime_dlls(texture_replacement_streaming_tests)
   gtest_discover_tests(texture_replacement_streaming_tests)
 
+  add_executable(replay_pairs_tests
+    replay_pairs_test.cpp
+  )
+  target_include_directories(replay_pairs_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(replay_pairs_tests PRIVATE AURORA TARGET_PC)
+  target_link_libraries(replay_pairs_tests PRIVATE
+    aurora::gx
+    aurora::vi
+    gtest
+    gtest_main
+  )
+  aurora_copy_runtime_dlls(replay_pairs_tests)
+  gtest_discover_tests(replay_pairs_tests)
+
+  add_executable(replay_sheets_tests
+    replay_sheets_test.cpp
+  )
+  target_include_directories(replay_sheets_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(replay_sheets_tests PRIVATE AURORA TARGET_PC)
+  target_link_libraries(replay_sheets_tests PRIVATE
+    aurora::gx
+    aurora::vi
+    gtest
+    gtest_main
+  )
+  aurora_copy_runtime_dlls(replay_sheets_tests)
+  gtest_discover_tests(replay_sheets_tests)
+
   add_executable(gpu_cache_tests
     gpu_cache_test.cpp
     ../lib/webgpu/gpu_cache.cpp

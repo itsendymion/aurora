@@ -20,6 +20,7 @@
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_pixels.h>
 #include <tracy/Tracy.hpp>
 
@@ -32,6 +33,7 @@ extern "C" void Android_UnlockActivityMutex(void);
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -532,6 +534,33 @@ bool is_paused() noexcept {
 bool is_presentable() noexcept {
   return g_window != nullptr && !g_backgrounded.load(std::memory_order_acquire) &&
          g_surfaceReady.load(std::memory_order_acquire);
+}
+
+bool is_surface_ready() noexcept { return g_surfaceReady.load(std::memory_order_acquire); }
+
+bool wait_and_lock_surface(std::optional<SurfaceLock>& lock) noexcept {
+  bool waited = false;
+  while (true) {
+    lock.emplace();
+    if (is_surface_ready()) {
+      if (waited) {
+        Log.info("The window has a surface again");
+      }
+      return true;
+    }
+    lock.reset();
+    if (!waited) {
+      Log.info("Waiting for the window's surface");
+      waited = true;
+    }
+    // Takes in Android's pause and resume; the events stay queued for poll_events.
+    SDL_PumpEvents();
+    if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_TERMINATING)) {
+      Log.error("Quit while waiting for the window's surface");
+      return false;
+    }
+    SDL_Delay(1);
+  }
 }
 
 void set_surface_ready(bool ready) noexcept {

@@ -12,7 +12,9 @@
 #include "../internal.hpp"
 #include "../gfx/texture.hpp"
 
+#include <array>
 #include <span>
+#include <vector>
 
 #include <dolphin/gx/GXEnum.h>
 
@@ -82,6 +84,7 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
 // under. Nothing outside a kept tick or a replay.
 void on_view(const float* view) noexcept;
 void on_task(u64 task) noexcept;
+void on_name(u64 name, u32 part) noexcept;
 
 // Around build_uniform: records the draw's matrices (first decode) or swaps in the
 // blended ones (replay). after_uniform puts the state's matrices back.
@@ -91,5 +94,29 @@ void after_uniform() noexcept;
 // the replay's counts are left as they were.
 void before_uniform_probe(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept;
 void after_uniform_probe() noexcept;
+
+// For the tests: the pairs a tick's position draws get, each this tick's draw's index in the
+// previous tick or -1, under a camera that stands still. Not while a tick is kept.
+namespace testing {
+struct Draw {
+  float at[3];
+  float radius;
+  u64 model;             // draws of one model are alike in all but place
+  bool additive = false; // ... and drawn over the picture, sorted by depth
+  u64 name = 0;          // what it is a piece of (aurora_replay_name)
+  u32 part = 0;          // which piece
+  std::array<std::array<float, 3>, 4> corners{}; // of a quad that is not a square facing us; `at` is their mean
+};
+// What the camera cut test goes by: the pairs that moved, and those of them that went too far.
+struct Moved {
+  u32 near = 0;
+  u32 far = 0;
+};
+std::vector<s32> pair_draws(std::span<const Draw> previous, std::span<const Draw> current, bool names = true,
+                            Moved* moved = nullptr);
+// The same for draws given by their vertices in order, all alike but in place.
+using Row = std::vector<std::array<float, 3>>;
+std::vector<s32> pair_rows(std::span<const Row> previous, std::span<const Row> current, bool sheets = true);
+} // namespace testing
 
 } // namespace aurora::gx::replay

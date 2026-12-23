@@ -329,7 +329,7 @@ bool begin_frame() noexcept {
     if (window::is_paused()) {
       return false;
     }
-    if (!g_surface) {
+    if (!webgpu::is_surface_current()) {
       webgpu::refresh_surface(true);
       if (!g_surface) {
         return false;
@@ -404,7 +404,7 @@ void submit_frame(bool present, imgui::DrawData imguiDrawData) noexcept {
     auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
     {
       window::SurfaceLock surfaceLock;
-      if (present && window::is_presentable() && g_surface) {
+      if (present && window::is_presentable() && webgpu::is_surface_current()) {
         ZoneScopedN("Acquire texture");
         wgpu::SurfaceTexture surfaceTexture;
         g_surface.GetCurrentTexture(&surfaceTexture);

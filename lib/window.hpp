@@ -3,6 +3,8 @@
 #include <aurora/aurora.h>
 #include <aurora/event.h>
 
+#include <optional>
+
 struct SDL_Window;
 struct SDL_Renderer;
 
@@ -40,6 +42,12 @@ SDL_Window* get_sdl_window();
 SDL_Renderer* get_sdl_renderer();
 bool is_paused() noexcept;
 bool is_presentable() noexcept;
+// Whether the window has a surface to draw on. On Android, only a `true` read under a SurfaceLock holds: the surface
+// then stays until the lock is let go.
+bool is_surface_ready() noexcept;
+// Android: waits until the window has a surface, and leaves `lock` holding it there. False when the app is quitting
+// instead. Call from SDL's main thread, without a SurfaceLock.
+bool wait_and_lock_surface(std::optional<SurfaceLock>& lock) noexcept;
 void set_surface_ready(bool ready) noexcept;
 void set_title(const char* title);
 void set_fullscreen(bool fullscreen);
