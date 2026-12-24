@@ -57,6 +57,10 @@ extern bool g_cutoutHints;
 extern gfx::BumpMapping g_bumpMapping;
 // aurora::gfx::set_psx_mode: the PlayStation look for perspective draws.
 extern gfx::PsxMode g_psxMode;
+// A stacked glow's place in its run, from 0: how many times it is brought nearer (glow_stack_offset, gx.cpp).
+constexpr u8 MaxGlowRun = 4;
+constexpr u8 glow_stack_index(u8 run) noexcept { return run > 1 ? run - 1 : 0; }
+
 constexpr bool UseReversedZ = true;
 
 constexpr u32 MaxTextures = GX_MAX_TEXMAP;
@@ -396,6 +400,7 @@ struct GXState {
   bool colorUpdate = true;
   bool alphaUpdate = true;
   bool backdropHint = false; // GXSetBackdropHint: normal alpha 2/3
+  u8 glowRun = 0; // stacked glows drawn in a row, this draw's included, up to MaxGlowRun (note_glow_stack)
   u8 numChans = 0;
   u8 numIndStages = 0;
   u8 numTevStages = 0;

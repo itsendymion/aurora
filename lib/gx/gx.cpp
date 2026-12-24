@@ -370,6 +370,17 @@ void set_render_scissor(const gfx::ClipRect& scissor) noexcept {
 
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept { return g_gxState.textures[static_cast<size_t>(id)]; }
 
+// Glows are often stacked: additive sheets in one plane, each writing depth and tested less-or-equal, so that every
+// one shows. The console's 24-bit depth rounds them to the same value. A 32-bit float is far finer away from the near
+// plane, and there the last bits of the interpolation decide, pixel by pixel, whether a sheet passes the one before.
+// So each draw of such a stack (g_gxState.glowRun, counted by note_glow_stack) is brought nearer than the one before by
+// a few of the float's steps, up to the fourth; the first keeps its depth.
+constexpr float GlowStackStep = 32.0f; // the opening's searchlight is 0.9 to 1.6 steps apart; clean from 8 to 256
+
+static float glow_stack_offset() noexcept {
+  return -GlowStackStep * static_cast<float>(glow_stack_index(g_gxState.glowRun));
+}
+
 wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout,
                                     const PipelineOptions& options, ArrayRef<wgpu::VertexBufferLayout> vtxBuffers,
                                     wgpu::ShaderModule shader, const char* label) noexcept {
@@ -587,7 +598,7 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   config.blendFacDst = blendFactor(g_gxState.blendFacDst);
   config.blendOp = g_gxState.blendOp;
   config.dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX;
-  config.polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset);
+  config.polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset + glow_stack_offset());
   config.polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale);
   config.polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp);
   config.depthCompare = g_gxState.depthCompare;

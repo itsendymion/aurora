@@ -208,4 +208,179 @@ TEST(ReplayNames, TheUnnamedKeepTheirPairs) {
     }
   }
 }
+
+using aurora::gx::replay::testing::pair_sets;
+using aurora::gx::replay::testing::Set;
+
+// Antonio's fire (the opening, ticks 28961 to 28971): flames in front of him and behind him, each with its own
+// matrices, each showing the next picture of one flipbook every tick.
+constexpr int Flames = 8;
+constexpr int Pictures = 4;
+std::vector<Set> flames(int tick) {
+  std::vector<Set> sets;
+  for (int k = 0; k < Flames; ++k) {
+    const bool front = k % 2 == 0;
+    const float x = static_cast<float>(k) * 3.f - 10.f;
+    sets.push_back({{x, 0.3f * static_cast<float>(tick), front ? -56.f : -74.f},
+                    100u + static_cast<u64>((k + tick) % Pictures),
+                    1u + static_cast<u64>(k)});
+  }
+  return sets;
+}
+
+TEST(ReplayNamedSets, AFlameKeepsItsMatricesThroughAFlipbook) {
+  const auto before = flames(10);
+  const auto now = flames(11);
+  const auto with = pair_sets(before, now);
+  const auto without = pair_sets(before, now, false);
+  int crossed = 0; // front to back or back to front: half way it stands in the man between them
+  for (int i = 0; i < Flames; ++i) {
+    EXPECT_EQ(with[i], i);
+    crossed += without[i] >= 0 && before[static_cast<size_t>(without[i])].at[2] != now[static_cast<size_t>(i)].at[2];
+  }
+  EXPECT_GT(crossed, 0);
+}
+
+// A flame that was not there a tick ago blends from none, and one that went leaves the rest.
+TEST(ReplayNamedSets, ANewFlameIsNew) {
+  auto before = flames(10);
+  const auto now = flames(11);
+  before.erase(before.begin() + 2);
+  const auto pairs = pair_sets(before, now);
+  EXPECT_EQ(pairs[2], -1);
+  for (int i = 0; i < Flames; ++i) {
+    if (i != 2) {
+      EXPECT_EQ(pairs[i], i < 2 ? i : i - 1);
+    }
+  }
+  const auto back = pair_sets(now, before);
+  for (size_t i = 0; i < before.size(); ++i) {
+    EXPECT_EQ(back[i], static_cast<s32>(i < 2 ? i : i + 1));
+  }
+}
+
+// A thing drawn with more matrices than it had, or one that went across the view, pairs as if it had no name.
+TEST(ReplayNamedSets, AThingThatChangedKeepsTheOldPairs) {
+  auto before = flames(10);
+  auto now = flames(11);
+  now[1].name = now[0].name;
+  before[1].name = 90;
+  now[5].at[0] += 400.f;
+  const auto with = pair_sets(before, now);
+  const auto without = pair_sets(before, now, false);
+  for (const size_t i : {0u, 1u, 5u}) {
+    EXPECT_EQ(with[i], without[i]) << i;
+  }
+}
+
+// Naming one thing changes no other's pair while it does not claim it: here those with names pair alike without.
+TEST(ReplayNamedSets, TheUnnamedKeepTheirPairs) {
+  auto before = flames(10);
+  auto now = flames(11);
+  for (size_t i = 0; i < now.size(); ++i) {
+    before[i].name = now[i].name = 0;
+  }
+  const Set apart{{60.f, 0.f, -90.f}, 300u, 50u};
+  before.push_back(apart);
+  now.push_back(apart);
+  const auto with = pair_sets(before, now);
+  EXPECT_EQ(with, pair_sets(before, now, false));
+  EXPECT_NE(with[0], 0);
+}
+
+// The flames without names had blended from ones that have one: each then gets its own back.
+TEST(ReplayNamedSets, TheUnnamedBesideTheNamedGetTheirOwn) {
+  auto before = flames(10);
+  auto now = flames(11);
+  for (size_t i = 0; i < now.size(); i += 3) {
+    before[i].name = now[i].name = 0;
+  }
+  const auto with = pair_sets(before, now);
+  const auto without = pair_sets(before, now, false);
+  for (size_t i = 0; i < now.size(); i += 3) {
+    EXPECT_NE(without[i], static_cast<s32>(i)) << i;
+    EXPECT_EQ(with[i], static_cast<s32>(i)) << i;
+  }
+}
+
+// Drachma's Tackle (tick 39054): sprites round an orb that has no name, all swapping textures every tick. The orb
+// had blended from the sprite above it; when that sprite's name takes its own matrices back, the orb takes its own.
+TEST(ReplayNamedSets, TheUnnamedGivesBackWhatANameClaims) {
+  const auto tackle = [](u64 tick) {
+    std::vector<Set> sets{{{-4.6f, -3.1f, -38.8f}, 100u + tick % 3, 0u}};
+    const float at[3][3] = {{-4.6f, 11.7f, -27.f}, {-15.6f, -13.f, -26.9f}, {6.3f, 6.7f, -51.3f}};
+    for (u64 k = 0; k < 3; ++k) {
+      sets.push_back({{at[k][0], at[k][1], at[k][2]}, 100u + (tick + 2 - k % 2) % 3, k + 1});
+    }
+    return sets;
+  };
+  const auto before = tackle(0);
+  const auto now = tackle(1);
+  EXPECT_NE(pair_sets(before, now, false)[0], 0);
+  EXPECT_EQ(pair_sets(before, now), (std::vector<s32>{0, 1, 2, 3}));
+}
+
+// The same ring with no names at all: the textures go round the sprites, the sprites hardly move.
+std::vector<Set> ring(int tick, float turn, bool flipbook) {
+  std::vector<Set> sets;
+  for (int k = 0; k < 8; ++k) {
+    const float a = static_cast<float>(k) * 0.785398f + turn * static_cast<float>(tick);
+    sets.push_back({{12.f * std::cos(a), 12.f * std::sin(a), -40.f}, 100u + static_cast<u64>(flipbook ? (k + tick) % 8 : k), 0u});
+  }
+  return sets;
+}
+
+TEST(ReplaySetsByPlace, SpritesThatSwapTexturesStayPut) {
+  const auto by = pair_sets(ring(0, 0.05f, true), ring(1, 0.05f, true), true, true);
+  const auto as = pair_sets(ring(0, 0.05f, true), ring(1, 0.05f, true));
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_NE(as[i], i);
+    EXPECT_EQ(by[i], i);
+  }
+}
+
+// Sprites that keep their textures and move are followed by them, near or not much nearer to another's place.
+TEST(ReplaySetsByPlace, SpritesThatKeepTexturesAreFollowed) {
+  for (const float turn : {0.05f, 0.3f, 0.5f}) {
+    const auto by = pair_sets(ring(0, turn, false), ring(1, turn, false), true, true);
+    for (int i = 0; i < 8; ++i) {
+      EXPECT_EQ(by[i], i) << turn;
+    }
+  }
+}
+
+// The Judgement: rings of one texture, each stepping into the next one's place, look still and pair so.
+TEST(ReplaySetsByPlace, ATrainOfRingsLooksStill) {
+  const auto train = [](int tick) {
+    std::vector<Set> sets;
+    for (int k = 0; k < 10; ++k) {
+      sets.push_back({{static_cast<float>(k + tick) * 6.f, 0.f, -40.f}, 100u, 0u});
+    }
+    return sets;
+  };
+  const auto pairs = pair_sets(train(0), train(1), true, true);
+  for (int i = 0; i < 9; ++i) {
+    EXPECT_EQ(pairs[i], i + 1);
+  }
+}
+
+// A trail's pieces are sorted by depth, and the camera turns that order round: each keeps its own.
+TEST(ReplayNamedSets, PartsKeepTheirOwnInAnyOrder) {
+  std::vector<Set> before;
+  for (u32 k = 0; k < 4; ++k) {
+    before.push_back({{static_cast<float>(k) * 2.f, 0.f, -60.f}, 100u, 7u, k + 1});
+  }
+  auto now = before;
+  std::reverse(now.begin(), now.end());
+  EXPECT_EQ(pair_sets(before, now), (std::vector<s32>{3, 2, 1, 0}));
+}
+
+// A thing whose matrices something else drew with a tick ago was there all the same: it is not new.
+TEST(ReplayNamedSets, AThingThatSharedIsNotNew) {
+  auto before = flames(10);
+  const auto now = flames(11);
+  before[3].shared = true;
+  EXPECT_EQ(pair_sets(before, now)[3], pair_sets(before, now, false)[3]);
+  EXPECT_GE(pair_sets(before, now)[3], 0);
+}
 } // namespace

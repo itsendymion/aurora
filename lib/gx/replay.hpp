@@ -114,6 +114,15 @@ struct Moved {
 };
 std::vector<s32> pair_draws(std::span<const Draw> previous, std::span<const Draw> current, bool names = true,
                             Moved* moved = nullptr);
+// The same for the matrix sets things are drawn with, paired apart from the draws: alike in all but these.
+struct Set {
+  float at[3];
+  u64 textures;
+  u64 name = 0;
+  u32 part = 0;
+  bool shared = false; // something else drew with it too
+};
+std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> current, bool names = true, bool byPlace = false);
 // The same for draws given by their vertices in order, all alike but in place.
 using Row = std::vector<std::array<float, 3>>;
 std::vector<s32> pair_rows(std::span<const Row> previous, std::span<const Row> current, bool sheets = true);

@@ -179,6 +179,9 @@ void aurora_replay_task(uint64_t task);
 // previous tick, all of them or none, and with none when it was not there; the rest, and all of a thing with a
 // part said twice in a tick or whose pieces changed, pair as unnamed draws do.
 void aurora_replay_name(uint64_t name, uint32_t part);
+// Added to the part: the draws keep the name where they write depth too. Without it such a draw is taken for a
+// solid thing's, which pairs well enough without a name.
+#define AURORA_REPLAY_PART_ANY_DEPTH 0x80000000u
 // For the kept tick's replays (cleared when the next tick begins): leave out a task's draws,
 // or draw them moved by `world` (3x4 row major, applied in world space before the camera;
 // null stops). Only draws under a view can move.

@@ -91,6 +91,10 @@ struct Record {
   // The textures its TEV stages sample: records under one key pair with the same textures
   // first (match()).
   u64 textures = 0;
+  // The name of the thing it was drawn for (aurora_replay_name), 0 none, or when another thing drew with it too
+  // (sSharedNames), and which piece of the thing drew with it first.
+  u64 name = 0;
+  u32 part = 0;
   // debug=1: what else the draw read, to find what changes between ticks that is not
   // blended (indexed texture coordinates, indexed colours).
   u64 uvData = 0;
@@ -285,6 +289,11 @@ struct Tunables {
   // 0 leaves draws the game named (aurora_replay_name) to the pair the other passes find;
   // otherwise such a draw pairs with the previous tick's of its name, or with none (match_draws).
   float byName = 1.f;
+  // 0 leaves the matrix sets of what the game named to the pair the other passes find (match_named_records).
+  float setsByName = 1.f;
+  // 0 lets matrix sets pair with those of their textures however far off; otherwise a group of them that would go
+  // much further so than each to the nearest goes to the nearest (settle_by_place).
+  float setsByPlace = 1.f;
   // 1 logs, each tick, how many draws of named things were paired with another thing's (the replay suite's
   // check: tools/regress of skies-eternal). It counts with byName 0 as well.
   float crossed = 0.f;
@@ -359,6 +368,8 @@ std::vector<Mark> sMarks;
 std::vector<u8> sMarkBytes;
 std::vector<Record> sCurrent;
 std::vector<Record> sPrevious;
+std::vector<u64> sSharedNames; // the names that drew with a record something else drew with too
+std::vector<u64> sPrevSharedNames;
 std::vector<DrawRecord> sDraws;
 std::vector<DrawRecord> sPrevDraws;
 std::vector<float> sPositions;
@@ -488,6 +499,7 @@ s32 sView = -1;                 // the view the decode is under (index in sViews
 u64 sTask = 0;                  // the task whose draws the decode is in, 0 none
 u64 sName = 0;                  // the name of what the decode is drawing (aurora_replay_name), 0 none
 u32 sNamePart = 0;              // the next of its draws
+bool sNameAnyDepth = false;     // the name holds for draws that write depth too (AURORA_REPLAY_PART_ANY_DEPTH)
 absl::flat_hash_map<u64, u32> sTaskDraws; // draws each task made in the tick kept (or last closed)
 absl::flat_hash_set<u64> sHidden;         // tasks whose draws this tick's replays leave out
 absl::flat_hash_map<u64, Affine> sMoves;  // tasks whose draws this tick's replays move (world space)
@@ -4434,6 +4446,227 @@ void prepare_views() noexcept {
   }
 }
 
+// The records of each name in a tick, by their parts and then in the order they were first drawn with (the parts
+// of a thing are sorted by depth, which changes); empty for a name that shared one with something else.
+absl::flat_hash_map<u64, std::vector<u32>> named_records(const std::vector<Record>& records,
+                                                         const std::vector<u64>& sharedNames) {
+  absl::flat_hash_map<u64, std::vector<u32>> named;
+  for (size_t i = 0; i < records.size(); ++i) {
+    if (records[i].name != 0) {
+      named[records[i].name].push_back(static_cast<u32>(i));
+    }
+  }
+  for (auto& [name, list] : named) {
+    std::stable_sort(list.begin(), list.end(), [&](u32 a, u32 b) { return records[a].part < records[b].part; });
+  }
+  for (const u64 name : sharedNames) {
+    named[name].clear();
+  }
+  return named;
+}
+
+// A record without a name whose previous one a name has since claimed takes the nearest left of its key that nothing
+// took and no name owns, whatever its textures (the name proved them no guide), or none. Drachma's Tackle (tick
+// 39054): the orb in his hand, whose matrices several things share, had taken those of a sprite 19 units above it,
+// and half way hung beside his head although every sprite round it was put right by its name.
+void rematch_unnamed(std::vector<bool>& taken) {
+  std::vector<u32> lost;
+  const auto claimed = taken;
+  for (size_t i = 0; i < sCurrent.size(); ++i) {
+    const auto& r = sCurrent[i];
+    if (r.match < 0 || (r.name != 0 && claimed[r.match])) {
+      continue;
+    }
+    if (claimed[r.match]) {
+      lost.push_back(static_cast<u32>(i));
+    } else {
+      taken[r.match] = true;
+    }
+  }
+  for (const u32 i : lost) {
+    auto& r = sCurrent[i];
+    r.match = -1;
+    float nearest = std::numeric_limits<float>::max();
+    for (size_t k = 0; k < sPrevious.size(); ++k) {
+      const auto& p = sPrevious[k];
+      if (taken[k] || p.name != 0 || !(p.key == r.key)) {
+        continue;
+      }
+      const float d = distance2(p, r);
+      if (d < nearest && close_enough(p, r)) {
+        nearest = d;
+        r.match = static_cast<s32>(k);
+      }
+    }
+    if (r.match >= 0) {
+      taken[r.match] = true;
+    }
+  }
+}
+
+// The records the game says are one thing's (aurora_replay_name) pair with that thing's in the previous tick, one
+// for one in order, or, when it was not there, with nothing, as its draws do (match_draws). A record is paired
+// apart from the draws made with it, so naming those alone does not hold it: Antonio's fire (the opening, ticks
+// 28961 to 28971) is a cloud of flames, each its own matrices, stepping through a flipbook, and textures come
+// first (match()), so each flame's matrices blended from those of the flame that had shown its picture a tick
+// ago, up to 28 units off at a distance of 60, and half way the flames in front of him stood behind him. A thing
+// with other records than it had, one that shared a record with something else in either tick (strips the CPU put
+// in view space all draw with the identity), or one that moved too far, keeps the pairs found without names.
+// Nothing is counted: the cut test judges by the pairs found without names.
+void match_named_records() {
+  if (sTunables.byName == 0.f || sTunables.setsByName == 0.f) {
+    return;
+  }
+  const auto now = named_records(sCurrent, sSharedNames);
+  if (now.empty()) {
+    return;
+  }
+  const auto before = named_records(sPrevious, sPrevSharedNames);
+  std::vector<bool> taken(sPrevious.size(), false);
+  for (const auto& [name, list] : now) {
+    const auto was = before.find(name);
+    if (list.empty()) {
+      continue;
+    }
+    if (was == before.end()) {
+      for (const u32 i : list) {
+        sCurrent[i].match = -1;
+      }
+      continue;
+    }
+    const auto& then = was->second;
+    bool same = then.size() == list.size();
+    for (size_t k = 0; k < list.size() && same; ++k) {
+      const auto& p = sPrevious[then[k]];
+      const auto& r = sCurrent[list[k]];
+      same = p.key == r.key && p.part == r.part && close_enough(p, r);
+    }
+    if (sTunables.debug >= 3.f && !same) {
+      Log.info("  sets of {:x}: {} now, {} before: left to the pairs found without names", name & 0xFFFFFF, list.size(),
+               then.size());
+    }
+    for (size_t k = 0; k < list.size() && same; ++k) {
+      sCurrent[list[k]].match = static_cast<s32>(then[k]);
+      taken[then[k]] = true;
+    }
+  }
+  rematch_unnamed(taken);
+}
+
+// Sprites that all show another texture every tick, so that each finds its textures on another: paired by texture
+// (match()), they fly across one another. Drachma's Tackle (tick 39054) has 14 round his hand; ten blended from
+// others 13 to 22 units off at a distance of 40, and half way the orb in his hand hung beside his head. The records
+// of a key are paired again by nearness alone, and where the two pairings part, each knot of records that traded
+// partners is judged whole: it takes the nearer pairs when they pair as many, go less than a third as far, and save
+// more than a tenth of its distance from the camera. So a quad that is only a little nearer another's place keeps
+// its textures' (the title logo). A name would not do here: The Judgement's rings each step into the next one's
+// place, and look still; paired each with itself, half way they stand in their own gaps.
+template <typename Distance2>
+void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_between) {
+  if (sTunables.setsByPlace == 0.f) {
+    return;
+  }
+  const auto from_camera = [](const Record& r) {
+    const auto f = flat(main_matrix(r));
+    return std::sqrt(f[3] * f[3] + f[7] * f[7] + f[11] * f[11]);
+  };
+  constexpr float Saved = 0.1f; // of the distance from the camera
+  constexpr float Ratio = 3.f;
+  absl::flat_hash_map<Key, std::vector<u32>> far; // the records of each key that has one paired far off
+  for (const auto& r : sCurrent) {
+    if (r.match >= 0 && std::sqrt(distance_between(sPrevious[r.match], r)) > Saved * from_camera(r)) {
+      far[r.key];
+    }
+  }
+  if (far.empty()) {
+    return;
+  }
+  for (u32 i = 0; i < sCurrent.size(); ++i) {
+    if (const auto it = far.find(sCurrent[i].key); it != far.end()) {
+      it->second.push_back(i);
+    }
+  }
+  for (const auto& [key, list] : far) {
+    const auto group = byKey.find(key);
+    constexpr size_t MostOffers = 256 * 256; // every record against every one: a group past this is no ring of sprites
+    if (list.size() < 2 || group.size() < 2 || list.size() * group.size() > MostOffers) {
+      continue;
+    }
+    std::vector<Offer> offers;
+    for (const u32 i : list) {
+      for (const u32 idx : group) {
+        offers.push_back({distance_between(sPrevious[idx], sCurrent[i]),
+                          look_distance(sPrevious[idx].look, sCurrent[i].look), i, idx,
+                          sPrevious[idx].textures != sCurrent[i].textures});
+      }
+    }
+    std::stable_sort(offers.begin(), offers.end(),
+                     [](const Offer& a, const Offer& b) { return Offers{}.before(a, b); });
+    absl::flat_hash_map<u32, u32> nearest; // by record, the previous one
+    absl::flat_hash_map<u32, u32> holder;  // by previous one, the record
+    for (const auto& o : offers) {
+      if (!nearest.contains(o.cur) && !holder.contains(o.prev) && close_enough(sPrevious[o.prev], sCurrent[o.cur])) {
+        nearest[o.cur] = o.prev;
+        holder[o.prev] = o.cur;
+      }
+    }
+    absl::flat_hash_map<u32, u32> held; // the same of the pairs as found
+    for (const u32 i : list) {
+      if (sCurrent[i].match >= 0) {
+        held[static_cast<u32>(sCurrent[i].match)] = i;
+      }
+    }
+    absl::flat_hash_set<u32> seen;
+    for (const u32 first : list) {
+      if (!seen.insert(first).second) {
+        continue;
+      }
+      std::vector<u32> knot{first};
+      for (size_t at = 0; at < knot.size(); ++at) {
+        const u32 i = knot[at];
+        const auto join = [&](const absl::flat_hash_map<u32, u32>& by, u32 prev) {
+          if (const auto it = by.find(prev); it != by.end() && seen.insert(it->second).second) {
+            knot.push_back(it->second);
+          }
+        };
+        if (sCurrent[i].match >= 0) {
+          join(holder, static_cast<u32>(sCurrent[i].match));
+        }
+        if (const auto it = nearest.find(i); it != nearest.end()) {
+          join(held, it->second);
+        }
+      }
+      size_t asPairs = 0;
+      size_t nearPairs = 0;
+      float asFound = 0.f;
+      float asNear = 0.f;
+      float away = 0.f;
+      for (const u32 i : knot) {
+        const auto& r = sCurrent[i];
+        away += from_camera(r);
+        if (r.match >= 0) {
+          ++asPairs;
+          asFound += std::sqrt(distance_between(sPrevious[r.match], r));
+        }
+        if (const auto it = nearest.find(i); it != nearest.end()) {
+          ++nearPairs;
+          asNear += std::sqrt(distance_between(sPrevious[it->second], r));
+        }
+      }
+      if (nearPairs < asPairs || asFound <= Ratio * asNear || asFound - asNear <= Saved * away) {
+        continue;
+      }
+      for (const u32 i : knot) {
+        const auto it = nearest.find(i);
+        sCurrent[i].match = it != nearest.end() ? static_cast<s32>(it->second) : -1;
+      }
+      if (sTunables.debug != 0.f) {
+        Log.info("  {} sets paired by place, not texture: {:.1f} in all, not {:.1f}", knot.size(), asNear, asFound);
+      }
+    }
+  }
+}
+
 // Pairs this tick's records with the previous tick's, once, when the tick closes.
 void match() noexcept {
   const auto moves = camera_moves();
@@ -4571,6 +4804,8 @@ void match() noexcept {
     r.match = best;
     ++matched;
   }
+  settle_by_place(byKey, pair_distance2);
+  match_named_records();
   sTurns.resize(sCurrent.size());
   for (size_t i = 0; i < sCurrent.size(); ++i) {
     const auto& r = sCurrent[i];
@@ -4692,10 +4927,12 @@ void match() noexcept {
           show("fog", 0, a.fogColor, b.fogColor);
         }
         Log.info("  rec {}: pos {} desc {} fmt {} prim {} n {} mtx {} proj {} view {} tex {:x}; dist {:.2f} moved {:.3f} "
-                 "carried {:.3f} turn {:.2f}deg; at {:.1f},{:.1f},{:.1f} from #{} at {:.1f},{:.1f},{:.1f} tex {:x}{}",
+                 "carried {:.3f} turn {:.2f}deg; at {:.1f},{:.1f},{:.1f} from #{} at {:.1f},{:.1f},{:.1f} tex {:x} name {:x}/{} was {:x}/{}{}",
                  i, r.key.posArray, r.key.posDesc, r.key.fmt, r.key.prim, r.key.vtxCount, r.key.currentPnMtx,
                  static_cast<int>(r.m.projType), r.view, r.textures & 0xFFFFFF, dist, moved1, carriedMove, turn, f[3], f[7],
-                 f[11], r.match, pt[0], pt[1], pt[2], r.match >= 0 ? sPrevious[r.match].textures & 0xFFFFFF : 0, looks);
+                 f[11], r.match, pt[0], pt[1], pt[2], r.match >= 0 ? sPrevious[r.match].textures & 0xFFFFFF : 0,
+                 r.name & 0xFFFFFF, r.part, r.match >= 0 ? sPrevious[r.match].name & 0xFFFFFF : 0,
+                 r.match >= 0 ? sPrevious[r.match].part : 0, looks);
       }
     }
   }
@@ -4967,8 +5204,14 @@ void on_name(u64 name, u32 part) noexcept {
   if (!sRecording) {
     return;
   }
+  if (sName != name) {
+    // The state the last thing left may do for this one's first draw: it is looked at again all the same, so
+    // that a record two things draw with is seen to be shared (before_uniform).
+    g_gxState.dirty |= DirtyUniform;
+  }
   sName = name;
-  sNamePart = part << PartShift;
+  sNameAnyDepth = (part & AURORA_REPLAY_PART_ANY_DEPTH) != 0;
+  sNamePart = (part & ~AURORA_REPLAY_PART_ANY_DEPTH) << PartShift;
 }
 
 namespace {
@@ -5251,9 +5494,10 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
     }
     sRaw.insert(sRaw.end(), data, data + static_cast<size_t>(vtxCount) * vtxSize);
     if (sName != 0) {
-      // Only what is laid over the picture. A solid thing's piece pairs as before, but keeps its number.
+      // Only what is laid over the picture, or what the game says to name all the same (lightning writes depth).
+      // A solid thing's piece pairs as before, but keeps its number.
       const u32 part = sNamePart++;
-      if (!g_gxState.depthUpdate) {
+      if (!g_gxState.depthUpdate || sNameAnyDepth) {
         probe.name = sName;
         probe.part = part;
       }
@@ -5434,9 +5678,21 @@ void before_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
   if (sRecording) {
     const Key key = current_key(prim, fmt, vtxCount);
     const u64 hash = state_hash(key);
-    if (!sCurrentByHash.contains(hash)) {
+    if (const auto it = sCurrentByHash.find(hash); it != sCurrentByHash.end()) {
+      auto& shared = sCurrent[it->second];
+      if (shared.name != sName) {
+        for (const u64 name : {shared.name, sName}) {
+          if (name != 0) {
+            sSharedNames.push_back(name);
+          }
+        }
+        shared.name = 0;
+      }
+    } else {
       Record r{.key = key};
       r.view = draw_view();
+      r.name = sName;
+      r.part = sNamePart >> PartShift;
       save_matrices(r.m);
       save_look(r.look);
       if (sTunables.debug != 0.f) {
@@ -5912,6 +6168,44 @@ std::vector<s32> pair_draws(std::span<const Draw> previous, std::span<const Draw
   return pairs_found(was, moved);
 }
 
+std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> current, bool names, bool byPlace) {
+  const Tunables was = sTunables;
+  sTunables = Tunables{};
+  sTunables.byName = names ? 1.f : 0.f;
+  sTunables.setsByPlace = byPlace ? 1.f : 0.f;
+  const auto fill = [](std::span<const Set> from, std::vector<Record>& to, std::vector<u64>& sharedNames) {
+    to.clear();
+    sharedNames.clear();
+    for (const auto& set : from) {
+      Record r{};
+      r.m.pos[0] = {Vec4<float>{1.f, 0.f, 0.f, set.at[0]}, Vec4<float>{0.f, 1.f, 0.f, set.at[1]},
+                    Vec4<float>{0.f, 0.f, 1.f, set.at[2]}};
+      r.textures = set.textures;
+      r.name = set.shared ? 0 : set.name;
+      r.part = set.part;
+      if (set.shared) {
+        sharedNames.push_back(set.name);
+      }
+      to.push_back(r);
+    }
+  };
+  fill(previous, sPrevious, sPrevSharedNames);
+  fill(current, sCurrent, sSharedNames);
+  match();
+  std::vector<s32> pairs;
+  for (const auto& r : sCurrent) {
+    pairs.push_back(r.match);
+  }
+  sCurrent.clear();
+  sPrevious.clear();
+  sSharedNames.clear();
+  sPrevSharedNames.clear();
+  sTurns.clear();
+  sCut = false;
+  sTunables = was;
+  return pairs;
+}
+
 std::vector<s32> pair_rows(std::span<const Row> previous, std::span<const Row> current, bool sheets) {
   const Tunables was = sTunables;
   sTunables = Tunables{};
@@ -5961,6 +6255,8 @@ void aurora_replay_enable(bool enabled) {
     sMarkBytes = {};
     sCurrent = {};
     sPrevious = {};
+    sSharedNames = {};
+    sPrevSharedNames = {};
     sCurrentByHash = {};
     sDraws = {};
     sPrevDraws = {};
@@ -6020,6 +6316,8 @@ void aurora_replay_begin_tick() {
   sSkip = false;
   sPrevious = std::move(sCurrent);
   sCurrent.clear();
+  sPrevSharedNames = std::move(sSharedNames);
+  sSharedNames.clear();
   sPrevDraws = std::move(sDraws);
   sDraws.clear();
   sPrevScreenMoves = std::move(sScreenMoves);
@@ -6341,6 +6639,10 @@ bool aurora_replay_set_tunable(const char* name, float value) {
     sTunables.sameMaterial = value;
   } else if (n == "byname") {
     sTunables.byName = value;
+  } else if (n == "setsbyplace") {
+    sTunables.setsByPlace = value;
+  } else if (n == "setsbyname") {
+    sTunables.setsByName = value;
   } else if (n == "crossed") {
     sTunables.crossed = value;
   } else if (n == "texswap") {

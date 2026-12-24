@@ -1112,6 +1112,19 @@ static void fill_small_arrays(const SmallArrays& plan, ByteBuffer& out) noexcept
   }
 }
 
+// Counts the additive, depth-writing, less-or-equal 3D draws in a row (glow_stack_offset, gx.cpp): every draw of the
+// stream, those left out as off screen too, so that a replay numbers them as the tick did.
+static void note_glow_stack() noexcept {
+  auto& state = g_gxState;
+  const bool stacks = state.blendMode == GX_BM_BLEND && state.blendFacDst == GX_BL_ONE && state.depthCompare &&
+                      state.depthUpdate && state.depthFunc == GX_LEQUAL && state.projType == GX_PERSPECTIVE;
+  const u8 run = stacks ? std::min<u8>(state.glowRun + 1, MaxGlowRun) : 0;
+  if (glow_stack_index(run) != glow_stack_index(state.glowRun)) {
+    state.dirty |= DirtyPipeline;
+  }
+  state.glowRun = run;
+}
+
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
   ZoneScoped;
   u32 vtxSize;
@@ -1131,6 +1144,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       handle_draw_overrun(totalVtxBytes, reader);
     }
 
+  note_glow_stack();
   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
   const auto vertexData = reader.take(totalVtxBytes);
   if (trace_2d::enabled() && !replay::replaying())
@@ -1599,6 +1613,7 @@ void handle_aurora(ByteReader& reader) noexcept {
       UNLIKELY { trace_2d::draw(prim, fmt, vtxCount, vtxSize, vertexData.data()); }
     const u8* vertices = replay::vertices(prim, fmt, vtxCount, vtxSize, vertexData.data());
     const gfx::Range vertRange = gfx::push_verts(vertices, vertexData.size(), 4);
+    note_glow_stack();
     if (indexCount != 0) {
       push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
     }
