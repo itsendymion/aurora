@@ -75,7 +75,13 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   }
   if (data.bindGroups.textureBindGroup && !gfx::debug_bind_once(true) &&
       !gfx::texture_bind_repeats(data.bindGroups.textureBindGroup)) {
-    pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));
+    const auto bindGroup = gfx::find_bind_group(data.bindGroups.textureBindGroup);
+    if (!bindGroup)
+      UNLIKELY {
+        gfx::texture_bind_repeats(0); // nothing is bound for the next draw to repeat
+        return;
+      }
+    pass.SetBindGroup(2, bindGroup);
     gfx::note_texture_bind();
   }
   // The shared index buffer is bound once a pass; a draw's range is its first index

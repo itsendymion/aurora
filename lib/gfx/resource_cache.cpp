@@ -100,7 +100,16 @@ BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor) {
 wgpu::BindGroup find_bind_group(BindGroupRef id) {
   std::lock_guard lock{g_bindGroupCacheMutex};
   const auto it = g_cachedBindGroups.find(id);
-  CHECK(it != g_cachedBindGroups.end(), "get_bind_group: failed to locate {:x}", id);
+  if (it == g_cachedBindGroups.end())
+    UNLIKELY {
+      // The end of the map must never be read: a release build then searches for ever. The caller drops the draw.
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        Log.error("A draw's bind group {:x} is gone from the cache; it is left out", id);
+      }
+      return {};
+    }
   return it->second.bindGroup;
 }
 

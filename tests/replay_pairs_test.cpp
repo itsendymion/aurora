@@ -383,4 +383,74 @@ TEST(ReplayNamedSets, AThingThatSharedIsNotNew) {
   EXPECT_EQ(pair_sets(before, now)[3], pair_sets(before, now, false)[3]);
   EXPECT_GE(pair_sets(before, now)[3], 0);
 }
+using aurora::gx::replay::testing::Uniform;
+using aurora::gx::replay::testing::uniform_records;
+
+// The world map's cloud sheets (tick 4,229 of the map tour's card-crash): strips of many lengths in one state, drawn
+// with the first one's uniform. Those with blended coordinates build their own on a replay, and take the first one's.
+TEST(ReplayUniforms, AStripTakesTheRecordOfItsRun) {
+  const std::vector<Uniform> draws{{1.f, 18, true}, {1.f, 4, false, true}, {1.f, 14, false, true}, {1.f, 5},
+                                   {1.f, 7, false, true}, {2.f, 7, true}, {2.f, 18, false, true}, {1.f, 18, true},
+                                   {1.f, 7, false, true}};
+  EXPECT_EQ(uniform_records(draws), (std::vector<s32>{0, 0, 0, 0, 1, 1, 0, 0}));
+  EXPECT_EQ(uniform_records(draws, false), (std::vector<s32>{0, -1, -1, -1, 1, -1, 0, -1}));
+}
+
+// A draw that built its own uniform keeps its own record, whatever stood before it.
+TEST(ReplayUniforms, ADrawThatBuiltItsOwnKeepsIt) {
+  const std::vector<Uniform> draws{{1.f, 18, true}, {1.f, 4, true}, {1.f, 9, false, true}};
+  EXPECT_EQ(uniform_records(draws), (std::vector<s32>{0, 1, 1}));
+}
+
+using aurora::gx::replay::testing::camera_cuts;
+
+// A battle's quarter turn at 25 to 30 degrees a tick, six ticks running, is a swing, unless the scene comes apart
+// (Veltarn's floor). Out of nowhere, or past 30 degrees, it is a cut either way.
+TEST(ReplayCuts, AFastSwingIsNoCut) {
+  for (const float turn : {25.1f, 27.f, 28.5f}) {
+    EXPECT_FALSE(camera_cuts(turn, turn, 100.f, 100.f)) << turn;
+    EXPECT_TRUE(camera_cuts(turn, turn, 100.f, 100.f, true)) << turn;
+    EXPECT_TRUE(camera_cuts(turn, 0.f, 0.f, 0.f)) << turn;
+    EXPECT_FALSE(camera_cuts(turn, 12.f, 100.f, 100.f)) << turn;
+  }
+  EXPECT_TRUE(camera_cuts(31.f, 29.f, 100.f, 100.f));
+}
+
+// The tunnel of session 35 (tick 23,859): the camera is elsewhere, turned the same way.
+TEST(ReplayCuts, AFarJumpWithoutATurnIsACut) {
+  EXPECT_TRUE(camera_cuts(0.f, 0.f, 2857.71f, 0.f));
+  EXPECT_FALSE(camera_cuts(0.f, 0.f, 1500.f, 1400.f)); // fast, but as fast as before
+  EXPECT_FALSE(camera_cuts(0.f, 0.f, 400.f, 0.f));
+}
+
+// Quake's puffs (tick 52,960 of the zone 2 run): more sprites than every one can be tried against every other, which
+// take the texture of the one beside them as they rise. Each keeps its own place.
+TEST(ReplaySetsByPlace, ACrowdOfSpritesStaysPut) {
+  constexpr int Count = 400; // ten rows of forty round the camera, 23 units from one to the next
+  const auto crowd = [](int tick) {
+    std::vector<Set> sets;
+    for (int k = 0; k < Count; ++k) {
+      const float a = static_cast<float>(k % 40) * 0.157080f;
+      const float up = static_cast<float>(k / 40) * 20.f - 90.f + 5.f * static_cast<float>(tick);
+      sets.push_back({{150.f * std::cos(a), up, 150.f * std::sin(a)}, 100u + static_cast<u64>((k + tick) % 21), 0u});
+    }
+    return sets;
+  };
+  const auto wrong = [](const std::vector<s32>& pairs) {
+    int count = 0;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      count += pairs[i] != static_cast<s32>(i);
+    }
+    return count;
+  };
+  EXPECT_EQ(wrong(pair_sets(crowd(0), crowd(1), true, true)), 0);
+  EXPECT_GT(wrong(pair_sets(crowd(0), crowd(1))), Count / 2);
+  // One goes and another comes 50 units off: the new one is not blended from the place of the one that went.
+  auto after = crowd(1);
+  after[5].at[1] -= 50.f;
+  const auto pairs = pair_sets(crowd(0), after, true, true);
+  EXPECT_EQ(pairs[5], -1);
+  EXPECT_EQ(wrong(pairs), 1);
+}
+
 } // namespace

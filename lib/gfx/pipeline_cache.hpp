@@ -42,5 +42,9 @@ PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTarge
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config);
 
 bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline);
+// A draw takes `ref` as it was found in an earlier frame: noted if it is still compiling.
+void note_pipeline_use(PipelineRef ref);
+// Whether a draw since begin_pipeline_frame wanted a pipeline that was still compiling.
+bool frame_lacks_pipelines() noexcept;
 
 } // namespace aurora::gfx

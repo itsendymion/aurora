@@ -931,9 +931,11 @@ void stop_worker_pool() {
     std::lock_guard lock{s_jobMutex};
     s_highPriorityJobs.clear();
     s_lowPriorityJobs.clear();
-  }
-  for (auto& worker : s_workers) {
-    worker.request_stop();
+    // Under the lock, or a worker that has just found nothing to do, and does not wait yet, misses the call and is
+    // never woken.
+    for (auto& worker : s_workers) {
+      worker.request_stop();
+    }
   }
   s_jobCv.notify_all();
   for (auto& worker : s_workers) {

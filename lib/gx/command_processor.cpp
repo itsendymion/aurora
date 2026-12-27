@@ -10,6 +10,7 @@
 #include <aurora/gfx.hpp>
 
 #include "../gfx/depth_peek.hpp"
+#include "../gfx/pipeline_cache.hpp"
 #include "../gfx/recording.hpp"
 #include "../internal.hpp"
 #include "dolphin/gd/GDGeometry.h"
@@ -1697,6 +1698,9 @@ void save_draw_cache(int slot) noexcept {
 void restore_draw_cache(int slot) noexcept {
   sOwed.active = false;
   sDrawCache = sSavedDrawCache[slot];
+  if (sDrawCache.hasPipeline) {
+    gfx::note_pipeline_use(sDrawCache.pipelineRef); // the first draw may take it without looking it up
+  }
 }
 
 } // namespace aurora::gx::fifo

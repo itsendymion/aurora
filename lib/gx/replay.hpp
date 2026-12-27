@@ -126,6 +126,16 @@ std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> c
 // The same for draws given by their vertices in order, all alike but in place.
 using Row = std::vector<std::array<float, 3>>;
 std::vector<s32> pair_rows(std::span<const Row> previous, std::span<const Row> current, bool sheets = true);
+// Whether a view's camera cut that turned and went so far this tick and the last; `apart`: the scene opens half way.
+bool camera_cuts(float turn, float turnBefore, float gone, float goneBefore, bool apart = false);
+// A tick's draws, and the record a replay blends each uniform it builds by (built or rebuilt), in order.
+struct Uniform {
+  float state;          // draws in one state share a uniform
+  u16 vtxCount;
+  bool built = false;   // the tick built one here
+  bool rebuilt = false; // the replay does too (a blended array's own pipeline)
+};
+std::vector<s32> uniform_records(std::span<const Uniform> draws, bool standing = true);
 } // namespace testing
 
 } // namespace aurora::gx::replay

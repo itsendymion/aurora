@@ -43,6 +43,7 @@ using NewPipelineCallback = std::function<CompiledPipeline()>;
 struct PendingPipeline {
   PipelineRef hash;
   NewPipelineCallback create;
+  bool listed = false; // from the list, not first asked for by a draw
 };
 
 struct PipelineCacheWrite {
@@ -91,6 +92,8 @@ static std::deque<PendingPipeline> g_pipelineQueue;
 static std::deque<PendingPipeline> g_backgroundPipelineQueue;
 static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
 static std::atomic_bool g_gpuCachePrunePending = false;
+// A draw of this frame wanted a pipeline that was still compiling (aurora_frame_lacks_pipelines).
+static std::atomic_bool g_frameLacksPipelines = false;
 
 static sqlite3* g_pipelineCacheDb = nullptr;
 static sqlite3_stmt* g_pipelineCacheLoadStmt = nullptr;
@@ -507,6 +510,7 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
       PendingPipeline pending{
           .hash = runtimeKey,
           .create = std::move(cb),
+          .listed = priority == PipelinePriority::Background,
       };
       switch (priority) {
       case PipelinePriority::Background:
@@ -533,6 +537,10 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
 
   if (notifyWorker) {
     g_pipelineQueueCv.notify_one();
+  }
+
+  if (priority == PipelinePriority::Normal && !pipelineReady) {
+    g_frameLacksPipelines.store(true, std::memory_order_relaxed);
   }
 
   if (blocking && !pipelineReady) {
@@ -983,6 +991,30 @@ static void pipeline_cache_writer() {
   }
 }
 
+// Builds a pipeline of the list (the cache and what a game ships with it, skies-eternal fork change). Any
+// WebGPU error is fatal, which would end a game at every start for a pipeline of a list made on another GPU that
+// this one refuses, whether or not it is ever drawn with. So one that fails here is logged and left empty, and a
+// draw that wants it is left out. Error scopes are the calling thread's own, so no other error is caught.
+static CompiledPipeline create_listed_pipeline(const PendingPipeline& pending) {
+  using webgpu::g_device;
+  bool failed = false;
+  g_device.PushErrorScope(wgpu::ErrorFilter::Internal);
+  g_device.PushErrorScope(wgpu::ErrorFilter::Validation);
+  auto result = pending.create();
+  for (int i = 0; i < 2; ++i) {
+    const auto future = g_device.PopErrorScope(
+        wgpu::CallbackMode::WaitAnyOnly,
+        [&](wgpu::PopErrorScopeStatus status, wgpu::ErrorType type, wgpu::StringView message) {
+          if (status == wgpu::PopErrorScopeStatus::Success && type != wgpu::ErrorType::NoError) {
+            failed = true;
+            Log.warn("Pipeline {:016x} of the list failed to compile and is left out: {}", pending.hash, message);
+          }
+        });
+    webgpu::g_instance.WaitAny(future, UINT64_MAX);
+  }
+  return failed ? CompiledPipeline{} : result;
+}
+
 static void pipeline_worker() {
 #ifdef TRACY_ENABLE
   tracy::SetThreadName("Pipeline compilation thread");
@@ -1015,7 +1047,7 @@ static void pipeline_worker() {
         g_compilingBackgroundRequested = false;
       }
     }
-    auto result = pending.create();
+    auto result = pending.listed ? create_listed_pipeline(pending) : pending.create();
     const auto pipelineCount = result.pipeline_count();
     {
       std::lock_guard lock{g_pipelineMutex};
@@ -1158,6 +1190,13 @@ void rebuild_pipeline_cache() {
   std::vector<KnownPipeline> known;
   {
     std::lock_guard lock{g_pipelineMutex};
+    // What still waits is for the layout before this one. Queued behind it, the new layout's pipelines would
+    // all come after the whole list; those of it still wanted (the offscreen layout's) are queued again below.
+    for (const auto& pending : g_backgroundPipelineQueue) {
+      g_pendingPipelines.erase(pending.hash);
+      --queuedPipelines;
+    }
+    g_backgroundPipelineQueue.clear();
     known.reserve(g_knownPipelines.size());
     for (const auto& pipeline : g_knownPipelines | std::views::values) {
       known.push_back(pipeline);
@@ -1229,6 +1268,7 @@ void shutdown_pipeline_cache() {
 }
 
 void begin_pipeline_frame() {
+  g_frameLacksPipelines.store(false, std::memory_order_relaxed);
   if (!g_hasPipelineThread) {
     g_pipelinesPerFrame = 0;
   }
@@ -1243,6 +1283,15 @@ void end_pipeline_frame() {
   }
 }
 
+void note_pipeline_use(PipelineRef ref) {
+  std::lock_guard guard{g_pipelineMutex};
+  if (!g_pipelines.contains(ref)) {
+    g_frameLacksPipelines.store(true, std::memory_order_relaxed);
+  }
+}
+
+bool frame_lacks_pipelines() noexcept { return g_frameLacksPipelines.load(std::memory_order_relaxed); }
+
 bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
   std::lock_guard guard{g_pipelineMutex};
   const auto it = g_pipelines.find(ref);
@@ -1254,3 +1303,5 @@ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
 }
 
 } // namespace aurora::gfx
+
+bool aurora_frame_lacks_pipelines() { return aurora::gfx::frame_lacks_pipelines(); }

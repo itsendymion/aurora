@@ -1202,6 +1202,7 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
 }
 
 bool refresh_surface(bool recreate) {
+  sync_game_thread();
   gfx::gpu_synchronize();
   if (!g_instance || !g_device) {
     return false;
@@ -1234,6 +1235,9 @@ bool refresh_surface(bool recreate) {
 }
 
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight, bool force) {
+  // A deferred frame (aurora_end_frame_deferred) is still being recorded, with the targets and the
+  // bind groups about to go: it is finished first.
+  sync_game_thread();
   gfx::gpu_synchronize();
   resize_swapchain_internal(width, height, nativeWidth, nativeHeight, force);
 }
@@ -1248,6 +1252,7 @@ uint32_t set_msaa(uint32_t samples) noexcept {
     Log.warn("MSAA stays off: the scene's normal buffer is in use, and it has one sample");
     return g_graphicsConfig.msaaSamples;
   }
+  sync_game_thread();
   gfx::gpu_synchronize();
   g_graphicsConfig.msaaSamples = samples;
   g_config.msaa = samples;

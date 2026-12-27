@@ -1519,6 +1519,8 @@ void push_debug_group(std::string label) {
 }
 } // namespace aurora::gfx
 
+void aurora_want_normals() { aurora::gfx::g_recorder.normalRequested = true; }
+
 void push_debug_group(const char* label) {
 #ifdef AURORA_GFX_DEBUG_GROUPS
   aurora::gfx::g_recorder.debugGroupStack.emplace_back(label);

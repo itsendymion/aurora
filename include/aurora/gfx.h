@@ -51,6 +51,17 @@ typedef enum {
 } AuroraTextureFilter;
 void aurora_set_texture_filtering(AuroraTextureFilter filter, uint16_t anisotropy);
 
+// Keeps the scene's normals from the next frame on (skies-eternal fork change), where the device can,
+// for a game that knows it will resolve them. Otherwise the first resolve that asks for them turns
+// them on for the frame after it, whose draws all need pipelines for the new target.
+void aurora_want_normals();
+
+// Whether a draw of the frame being recorded wanted a pipeline that was still compiling
+// (skies-eternal fork change), so that it may be left out of the picture: for a game that would
+// rather not show such a picture. Read after the draws and before the frame's end. False once the
+// pipelines are there, and for one that failed to compile, which no wait brings back.
+bool aurora_frame_lacks_pipelines();
+
 // Merge small draws (skies-eternal fork change; off by default, or AURORA_MERGE_SMALL_DRAWS=1).
 // For a game that invalidates the vertex cache before every primitive and points a texture
 // coordinate array at each primitive's own few coordinates, so no two draws share state: an

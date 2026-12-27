@@ -99,6 +99,7 @@ struct Record {
   // blended (indexed texture coordinates, indexed colours).
   u64 uvData = 0;
   u64 clrData = 0;
+  u64 state = 0; // state_hash of its state alone, whatever draw it was built for
 };
 
 // A draw with its positions in the stream (CPU-transformed geometry), as the first decode
@@ -201,6 +202,17 @@ struct Tunables {
   float cutTurn = 20.f;
   float cutTurnRatio = 3.f;
   float cutTurnMax = 30.f;
+  // ... and so is a turn of more than cutTurnSwing in which more than cutOpen of the screen opens half way between
+  // pieces of the scene (opening): at 25 to 30 degrees a tick so much comes into view at once that the floor of
+  // Veltarn's arena opened on the sky. Not every such turn: the battles' quarter turns go as fast, for up to six
+  // ticks, and most stay whole; as cuts they would run at the game's own rate. 0 leaves it to cutTurnMax.
+  float cutTurnSwing = 25.f;
+  float cutOpen = 0.025f;
+  // ... and so is one where a view's camera goes further than cutMove units and more than cutMoveRatio times as far
+  // as in the tick before, turned or not: the sewer's next stretch is put 2,858 units off with the camera (session 35,
+  // tick 23859), and half way the wall stood open. 0 leaves moves to the draws turned away.
+  float cutMove = 1000.f;
+  float cutMoveRatio = 3.f;
   // A draw in view space under a view the previous tick had too, paired by the nearest after
   // the passes that follow runs and anchors, must have moved no further than worldJump of its
   // distance from the camera, or worldJumpRadius of its size, whichever allows more, as drawn
@@ -246,6 +258,8 @@ struct Tunables {
   float texJump = 0.25f;
   // 0 leaves texture coordinates in the stream unblended.
   float uvs = 1.f;
+  // 0 looks up a uniform that only a replay builds by its own draw; otherwise it is the one that stood (standing_record).
+  float standing = 1.f;
   // 1 draws an additive flipbook draw twice, the previous tick's cell faded out and this one's
   // faded in; 0 shows the cell as it is.
   float crossfade = 0.f;
@@ -294,6 +308,11 @@ struct Tunables {
   // 0 lets matrix sets pair with those of their textures however far off; otherwise a group of them that would go
   // much further so than each to the nearest goes to the nearest (settle_by_place).
   float setsByPlace = 1.f;
+  // ... in groups of at most this many in a tick (nearest_of_many past 256 by 256).
+  float placeMost = 2048.f;
+  // ... and in one past 256 by 256, a set paired by place further off than this much of its distance from the camera
+  // is drawn unblended; 0 blends it.
+  float placeFar = 0.1f;
   // 1 logs, each tick, how many draws of named things were paired with another thing's (the replay suite's
   // check: tools/regress of skies-eternal). It counts with byName 0 as well.
   float crossed = 0.f;
@@ -374,6 +393,13 @@ std::vector<DrawRecord> sDraws;
 std::vector<DrawRecord> sPrevDraws;
 std::vector<float> sPositions;
 std::vector<float> sPrevPositions;
+// Which draws of the tick built a uniform (before_uniform), by their place among all of its draws, and the place of the
+// decode's draw. A run of draws in one state has one uniform, the first draw's; a replay builds more, as a draw with a
+// blended array has a pipeline of its own (resolve_gx_draw), and those take the run's record (standing_record).
+std::vector<u32> sBuilds;
+size_t sBuildCursor = 0; // replay: the first of sBuilds not before the decode's draw
+u32 sPrimIndex = 0;      // the draws decoded so far, this one included
+s32 sStanding = -1;      // replay: the record the last uniform was blended by
 u32 sDrawIndex = 0; // the next direct-position draw of the decode
 u32 sStillPaired = 0; // position draws of the last closed tick paired because they did not move
 u32 sUvUnpaired = 0;  // draws of the tick being kept with coordinates but indexed positions
@@ -491,6 +517,7 @@ using Affine = Mat3x4<float>;
 std::vector<Affine> sViews;     // this tick's views, distinct, in the order first marked
 std::vector<Affine> sPrevViews; // ... and the previous tick's
 std::vector<float> sPrevTurns;  // each view's camera turn (degrees) in the previous tick
+std::vector<float> sPrevMoves;  // ... and how far it went
 // How far each screen-space draw moved from its partner (x, y; NaN where it had none), this
 // tick's and the previous tick's, indexed as the draws are.
 std::vector<std::array<float, 2>> sScreenMoves;
@@ -4553,6 +4580,103 @@ void match_named_records() {
   rematch_unnamed(taken);
 }
 
+// settle_by_place's pairing for a group too big to weigh every record against every one and sort it all (Quake's fire,
+// zone 2 of the late game, tick 52964: 779 puffs before and 717 now, 560,000 pairs, 21 textures): each record offers
+// its nearest few of the previous ones still free, the offers are taken nearest first, and those left without one
+// offer again. False when the group is not all under one view.
+bool nearest_of_many(const std::vector<u32>& list, std::span<const u32> group,
+                     const std::vector<std::optional<Affine>>& moves, absl::flat_hash_map<u32, u32>& nearest,
+                     absl::flat_hash_map<u32, u32>& holder) {
+  const s32 view = sCurrent[list[0]].view;
+  if (std::any_of(list.begin(), list.end(), [&](u32 i) { return sCurrent[i].view != view; }) ||
+      std::any_of(group.begin(), group.end(), [&](u32 i) { return sPrevious[i].view != view; })) {
+    return false;
+  }
+  const bool carried = view >= 0 && static_cast<size_t>(view) < moves.size() && moves[view];
+  // The free previous ones, as drawn and with the camera's move taken out (pair_distance2).
+  std::vector<u32> prev(group.begin(), group.end());
+  std::array<std::vector<float>, 6> at;
+  for (auto& a : at) {
+    a.resize(prev.size());
+  }
+  for (size_t j = 0; j < prev.size(); ++j) {
+    const auto f = flat(main_matrix(sPrevious[prev[j]]));
+    const float drawn[3] = {f[3], f[7], f[11]};
+    float still[3] = {drawn[0], drawn[1], drawn[2]};
+    if (carried) {
+      transform_point(*moves[view], drawn, still);
+    }
+    for (int c = 0; c < 3; ++c) {
+      at[c][j] = drawn[c];
+      at[3 + c][j] = still[c];
+    }
+  }
+  std::vector<u32> left = list;
+  std::vector<Offers> found;
+  constexpr int Rounds = 16;
+  for (int round = 0; round < Rounds && !left.empty() && !prev.empty(); ++round) {
+    found.assign(left.size(), {});
+    const size_t count = prev.size();
+    sWorkers.run(left.size(), 32, [&](size_t begin, size_t end) {
+      std::vector<float> d(count);
+      for (size_t k = begin; k < end; ++k) {
+        const auto& r = sCurrent[left[k]];
+        const auto f = flat(main_matrix(r));
+        const float x = f[3], y = f[7], z = f[11];
+        for (size_t j = 0; j < count; ++j) {
+          const float ax = at[0][j] - x, ay = at[1][j] - y, az = at[2][j] - z;
+          const float bx = at[3][j] - x, by = at[4][j] - y, bz = at[5][j] - z;
+          d[j] = std::min(ax * ax + ay * ay + az * az, bx * bx + by * by + bz * bz);
+        }
+        auto& best = found[k];
+        for (size_t j = 0; j < count; ++j) {
+          if (best.count == Offers::Max && d[j] > best.list[Offers::Max - 1].d) {
+            continue;
+          }
+          const auto& p = sPrevious[prev[j]];
+          best.keep({d[j], look_distance(p.look, r.look), left[k], static_cast<u32>(j), p.textures != r.textures});
+        }
+      }
+    });
+    std::vector<Offer> offers;
+    for (const auto& f : found) {
+      offers.insert(offers.end(), f.list.begin(), f.list.begin() + f.count);
+    }
+    std::stable_sort(offers.begin(), offers.end(),
+                     [](const Offer& a, const Offer& b) { return Offers{}.before(a, b); });
+    std::vector<bool> taken(count, false);
+    absl::flat_hash_set<u32> again; // lost one it could have had: worth another round
+    for (const auto& o : offers) {
+      if (nearest.contains(o.cur)) {
+        continue;
+      }
+      if (taken[o.prev]) {
+        again.insert(o.cur);
+      } else if (close_enough(sPrevious[prev[o.prev]], sCurrent[o.cur])) {
+        nearest[o.cur] = prev[o.prev];
+        holder[prev[o.prev]] = o.cur;
+        taken[o.prev] = true;
+      }
+    }
+    std::erase_if(left, [&](u32 i) { return nearest.contains(i) || !again.contains(i); });
+    size_t kept = 0;
+    for (size_t j = 0; j < count; ++j) {
+      if (!taken[j]) {
+        prev[kept] = prev[j];
+        for (auto& a : at) {
+          a[kept] = a[j];
+        }
+        ++kept;
+      }
+    }
+    prev.resize(kept);
+    for (auto& a : at) {
+      a.resize(kept);
+    }
+  }
+  return true;
+}
+
 // Sprites that all show another texture every tick, so that each finds its textures on another: paired by texture
 // (match()), they fly across one another. Drachma's Tackle (tick 39054) has 14 round his hand; ten blended from
 // others 13 to 22 units off at a distance of 40, and half way the orb in his hand hung beside his head. The records
@@ -4562,7 +4686,8 @@ void match_named_records() {
 // its textures' (the title logo). A name would not do here: The Judgement's rings each step into the next one's
 // place, and look still; paired each with itself, half way they stand in their own gaps.
 template <typename Distance2>
-void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_between) {
+void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_between,
+                     const std::vector<std::optional<Affine>>& moves) {
   if (sTunables.setsByPlace == 0.f) {
     return;
   }
@@ -4588,26 +4713,35 @@ void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_be
   }
   for (const auto& [key, list] : far) {
     const auto group = byKey.find(key);
-    constexpr size_t MostOffers = 256 * 256; // every record against every one: a group past this is no ring of sprites
-    if (list.size() < 2 || group.size() < 2 || list.size() * group.size() > MostOffers) {
+    constexpr size_t MostOffers = 256 * 256; // every record against every one, sorted; past this, the nearest few
+    const float most = sTunables.placeMost;
+    if (list.size() < 2 || group.size() < 2 ||
+        (list.size() * group.size() > MostOffers &&
+         (static_cast<float>(list.size()) > most || static_cast<float>(group.size()) > most))) {
       continue;
     }
-    std::vector<Offer> offers;
-    for (const u32 i : list) {
-      for (const u32 idx : group) {
-        offers.push_back({distance_between(sPrevious[idx], sCurrent[i]),
-                          look_distance(sPrevious[idx].look, sCurrent[i].look), i, idx,
-                          sPrevious[idx].textures != sCurrent[i].textures});
-      }
-    }
-    std::stable_sort(offers.begin(), offers.end(),
-                     [](const Offer& a, const Offer& b) { return Offers{}.before(a, b); });
     absl::flat_hash_map<u32, u32> nearest; // by record, the previous one
     absl::flat_hash_map<u32, u32> holder;  // by previous one, the record
-    for (const auto& o : offers) {
-      if (!nearest.contains(o.cur) && !holder.contains(o.prev) && close_enough(sPrevious[o.prev], sCurrent[o.cur])) {
-        nearest[o.cur] = o.prev;
-        holder[o.prev] = o.cur;
+    if (list.size() * group.size() > MostOffers) {
+      if (!nearest_of_many(list, group, moves, nearest, holder)) {
+        continue;
+      }
+    } else {
+      std::vector<Offer> offers;
+      for (const u32 i : list) {
+        for (const u32 idx : group) {
+          offers.push_back({distance_between(sPrevious[idx], sCurrent[i]),
+                            look_distance(sPrevious[idx].look, sCurrent[i].look), i, idx,
+                            sPrevious[idx].textures != sCurrent[i].textures});
+        }
+      }
+      std::stable_sort(offers.begin(), offers.end(),
+                       [](const Offer& a, const Offer& b) { return Offers{}.before(a, b); });
+      for (const auto& o : offers) {
+        if (!nearest.contains(o.cur) && !holder.contains(o.prev) && close_enough(sPrevious[o.prev], sCurrent[o.cur])) {
+          nearest[o.cur] = o.prev;
+          holder[o.prev] = o.cur;
+        }
       }
     }
     absl::flat_hash_map<u32, u32> held; // the same of the pairs as found
@@ -4659,12 +4793,154 @@ void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_be
       for (const u32 i : knot) {
         const auto it = nearest.find(i);
         sCurrent[i].match = it != nearest.end() ? static_cast<s32>(it->second) : -1;
+        // One new in a crowd is left with whatever went, at the crowd's other end, and hung half way between them (the
+        // Tackle, tick 39324; Aura of Denial's sparks): it stands where the tick has it.
+        if (sTunables.placeFar != 0.f && list.size() * group.size() > MostOffers && it != nearest.end() &&
+            std::sqrt(distance_between(sPrevious[it->second], sCurrent[i])) >
+                sTunables.placeFar * from_camera(sCurrent[i])) {
+          sCurrent[i].match = -1;
+        }
       }
       if (sTunables.debug != 0.f) {
         Log.info("  {} sets paired by place, not texture: {:.1f} in all, not {:.1f}", knot.size(), asNear, asFound);
       }
     }
   }
+}
+
+// The share of the screen that the edge a-b opens going half way back to where it was (wasA-wasB), 0 when it goes over
+// what lies past it instead; `inside` is on its own piece's side. x and y are the projection's scales.
+float opened(const float* a, const float* b, const float* wasA, const float* wasB, const float* inside, float x, float y) {
+  using Point = std::array<float, 3>;
+  const auto half = [](const float* x, const float* y) {
+    return Point{0.5f * (x[0] + y[0]), 0.5f * (x[1] + y[1]), 0.5f * (x[2] + y[2])};
+  };
+  std::vector<Point> shape{{a[0], a[1], a[2]}, {b[0], b[1], b[2]}, half(b, wasB), half(a, wasA)};
+  const Point middle = half(a, b);
+  const Point middleThen = half(shape[2].data(), shape[3].data());
+  float toward = 0.f;
+  for (int c = 0; c < 3; ++c) {
+    toward += (middleThen[c] - middle[c]) * (inside[c] - middle[c]);
+  }
+  if (toward <= 0.f) {
+    return 0.f;
+  }
+  // Clipped to what the camera sees.
+  const float planes[5][4] = {
+      {0.f, 0.f, -1.f, -1.f}, {x, 0.f, -1.f, 0.f}, {-x, 0.f, -1.f, 0.f}, {0.f, y, -1.f, 0.f}, {0.f, -y, -1.f, 0.f}};
+  for (const auto& plane : planes) {
+    const auto side = [&](const Point& p) { return plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] + plane[3]; };
+    std::vector<Point> kept;
+    for (size_t i = 0; i < shape.size(); ++i) {
+      const Point& p = shape[i];
+      const Point& q = shape[(i + 1) % shape.size()];
+      const float sp = side(p);
+      const float sq = side(q);
+      if (sp >= 0.f) {
+        kept.push_back(p);
+      }
+      if ((sp >= 0.f) != (sq >= 0.f)) {
+        const float t = sp / (sp - sq);
+        kept.push_back({p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t});
+      }
+    }
+    shape = std::move(kept);
+    if (shape.size() < 3) {
+      return 0.f;
+    }
+  }
+  float twice = 0.f;
+  for (size_t i = 0; i < shape.size(); ++i) {
+    const Point& p = shape[i];
+    const Point& q = shape[(i + 1) % shape.size()];
+    twice += (p[0] * q[1] - q[0] * p[1]) / (p[2] * q[2]);
+  }
+  return std::abs(twice) * 0.5f * x * y * 0.25f; // of a picture 2 by 2
+}
+
+// How much of the screen opens between the scene's pieces half way, as a share of it. A piece new in view stands where
+// the tick has it; one beside it that stands still in the world, paired, goes half way back with the camera, and where
+// that takes it away from the edge they share, what is behind shows: the edge now and half way bound the opening.
+// Asked only in a camera swing fast enough to be a cut (cutTurnSwing), so it costs nothing elsewhere.
+float opening(const std::vector<std::optional<Affine>>& moves) {
+  using Corner = std::array<u32, 4>;
+  const auto scenery = [&](const DrawRecord& d) {
+    return d.identity && d.posCount == 3 && d.view >= 0 && static_cast<size_t>(d.view) < moves.size() && moves[d.view];
+  };
+  const auto corner = [](const DrawRecord& d, const float* at) {
+    Corner key;
+    std::memcpy(key.data(), at, 12);
+    key[3] = static_cast<u32>(d.view);
+    return key;
+  };
+  absl::flat_hash_set<Corner> alone;
+  for (const auto& d : sDraws) {
+    if (d.match < 0 && scenery(d)) {
+      for (u32 v = 0; v < d.key.vtxCount; ++v) {
+        alone.insert(corner(d, &sPositions[d.first + v * 3]));
+      }
+    }
+  }
+  if (alone.empty()) {
+    return 0.f;
+  }
+  std::vector<std::array<float, 2>> scales(moves.size(), {1.f, 1.f}); // each view's projection's
+  for (const auto& r : sCurrent) {
+    if (r.view >= 0 && static_cast<size_t>(r.view) < scales.size() && r.m.projType == GX_PERSPECTIVE) {
+      const auto& row = r.m.proj;
+      scales[r.view] = {std::abs(row[0][0]), std::abs(row[1][1])};
+    }
+  }
+  float open = 0.f;
+  for (const auto& d : sDraws) {
+    if (d.match < 0 || !scenery(d)) {
+      continue;
+    }
+    const float* now = &sPositions[d.first];
+    const float* then = &sPrevPositions[sPrevDraws[d.match].first];
+    const u32 count = d.key.vtxCount;
+    std::vector<bool> shared(count);
+    u32 found = 0;
+    bool still = true;
+    for (u32 v = 0; v < count; ++v) {
+      shared[v] = alone.contains(corner(d, now + v * 3));
+      found += shared[v];
+    }
+    for (u32 v = 0; v < count && still && found >= 2; ++v) {
+      float carried[3];
+      transform_point(*moves[d.view], then + v * 3, carried);
+      const float* b = now + v * 3;
+      const float off = std::hypot(carried[0] - b[0], carried[1] - b[1], carried[2] - b[2]);
+      still = off <= 0.002f * (std::hypot(b[0], b[1], b[2]) + d.radius);
+    }
+    if (found < 2 || !still) {
+      continue;
+    }
+    // A strip's edges join a vertex to the next two.
+    for (u32 v = 0; v < count; ++v) {
+      for (u32 w = v + 1; w < std::min(count, v + 3); ++w) {
+        if (shared[v] && shared[w]) {
+          open += opened(now + v * 3, now + w * 3, then + v * 3, then + w * 3, d.centroid,
+                         scales[d.view][0], scales[d.view][1]);
+        }
+      }
+    }
+  }
+  return open;
+}
+
+// Whether a view's camera cut: it turned `turn` degrees this tick and `turnBefore` the last, went `gone` units and
+// `goneBefore`; `apart` is asked whether the scene comes apart only when nothing else tells.
+template <typename Apart>
+bool camera_cut(float turn, float turnBefore, float gone, float goneBefore, const Apart& apart) {
+  if (sTunables.cutTurn != 0.f && turn > sTunables.cutTurn &&
+      (turn > sTunables.cutTurnRatio * turnBefore || turn > sTunables.cutTurnMax)) {
+    return true;
+  }
+  if (sTunables.cutMove != 0.f && gone > sTunables.cutMove && gone > sTunables.cutMoveRatio * goneBefore) {
+    return true;
+  }
+  return sTunables.cutTurnSwing != 0.f && turn > sTunables.cutTurnSwing && apart();
 }
 
 // Pairs this tick's records with the previous tick's, once, when the tick closes.
@@ -4804,7 +5080,7 @@ void match() noexcept {
     r.match = best;
     ++matched;
   }
-  settle_by_place(byKey, pair_distance2);
+  settle_by_place(byKey, pair_distance2, moves);
   match_named_records();
   sTurns.resize(sCurrent.size());
   for (size_t i = 0; i < sCurrent.size(); ++i) {
@@ -4949,18 +5225,19 @@ void match() noexcept {
          static_cast<float>(rejected) > sTunables.cutFraction * static_cast<float>(paired);
   {
     std::vector<float> turns(moves.size(), 0.f);
+    std::vector<float> gone(moves.size(), 0.f);
     for (size_t v = 0; v < moves.size(); ++v) {
       if (moves[v]) {
         const auto g = flat(*moves[v]);
         turns[v] = std::acos(std::clamp((g[0] + g[5] + g[10] - 1.f) * 0.5f, -1.f, 1.f)) * 57.29578f;
         const float before = v < sPrevTurns.size() ? sPrevTurns[v] : 0.f;
-        if (sTunables.cutTurn != 0.f && turns[v] > sTunables.cutTurn &&
-            (turns[v] > sTunables.cutTurnRatio * before || turns[v] > sTunables.cutTurnMax)) {
-          sCut = true;
-        }
+        gone[v] = std::sqrt(g[3] * g[3] + g[7] * g[7] + g[11] * g[11]);
+        sCut = sCut || camera_cut(turns[v], before, gone[v], v < sPrevMoves.size() ? sPrevMoves[v] : 0.f,
+                                   [&] { return opening(moves) > sTunables.cutOpen; });
       }
     }
     sPrevTurns = std::move(turns);
+    sPrevMoves = std::move(gone);
   }
   if (sTunables.debug != 0.f) {
     std::string camera;
@@ -5410,6 +5687,7 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
   if (!sRecording && !sReplaying) {
     return data;
   }
+  ++sPrimIndex;
   if (sRecording) {
     if (sTask != 0) {
       ++sTaskDraws[sTask];
@@ -5676,6 +5954,9 @@ void place() noexcept;
 
 void before_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
   if (sRecording) {
+    if (sBuilds.empty() || sBuilds.back() != sPrimIndex) {
+      sBuilds.push_back(sPrimIndex);
+    }
     const Key key = current_key(prim, fmt, vtxCount);
     const u64 hash = state_hash(key);
     if (const auto it = sCurrentByHash.find(hash); it != sCurrentByHash.end()) {
@@ -5690,6 +5971,7 @@ void before_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
       }
     } else {
       Record r{.key = key};
+      r.state = state_hash(Key{});
       r.view = draw_view();
       r.name = sName;
       r.part = sNamePart >> PartShift;
@@ -5756,28 +6038,60 @@ struct BlendMemo {
 std::vector<BlendMemo> sBlendMemos; // by record
 u64 sBlendPicture = 0;              // counts replays: each picture's memos are its own
 
-// A replay's blend of the uniform about to be built, from the record of the first decode
-// that has the same key and state.
-void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
-  if (sCut || sTunables.blend == 0.f || (sMotion == 1.f && sLooks == 1.f)) {
-    return;
+// The record of a uniform that the tick did not build at this draw, -1 when it built one here or the state is not that
+// of the uniform before. The tick drew it with the uniform that stood, the record of the first draw of its run, and a
+// record is found by its draw's vertex count as well as its state: looked up as itself, a strip of another length than
+// the first had none and stayed where the tick has it, while the rest of its sheet went half way. The world map's cloud
+// sheets came apart so, a strip of clear sky and thin lines between them, for as long as the ship turned (the map tour's
+// card-crash, ticks 4229 to 4250).
+s32 standing_record() noexcept {
+  if (sTunables.standing == 0.f || sStanding < 0) {
+    return -1;
+  }
+  while (sBuildCursor < sBuilds.size() && sBuilds[sBuildCursor] < sPrimIndex) {
+    ++sBuildCursor;
+  }
+  if (sBuildCursor < sBuilds.size() && sBuilds[sBuildCursor] == sPrimIndex) {
+    return -1;
+  }
+  return sCurrent[sStanding].state == state_hash(Key{}) ? sStanding : -1;
+}
+
+// The record a replay's uniform is blended by, -1 none: the one that stood, or the first decode's with the draw's key
+// and state.
+s32 uniform_record(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
+  if (const s32 standing = standing_record(); standing >= 0) {
+    return standing;
   }
   const Key key = current_key(prim, fmt, vtxCount);
   const auto it = sCurrentByHash.find(state_hash(key));
   if (it == sCurrentByHash.end()) {
     ++sStats.unknown;
+    return -1;
+  }
+  if (sCurrent[it->second].key != key) {
+    return -1;
+  }
+  sStanding = static_cast<s32>(it->second);
+  return sStanding;
+}
+
+// A replay's blend of the uniform about to be built, from its record (uniform_record).
+void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
+  if (sCut || sTunables.blend == 0.f || (sMotion == 1.f && sLooks == 1.f)) {
     return;
   }
-  const Record& cur = sCurrent[it->second];
-  if (cur.key != key || cur.match < 0) {
+  const s32 index = uniform_record(prim, fmt, vtxCount);
+  if (index < 0 || sCurrent[index].match < 0) {
     return;
   }
+  const Record& cur = sCurrent[index];
   const Record& prev = sPrevious[cur.match];
   auto& state = g_gxState;
   if (sBlendMemos.size() < sCurrent.size()) {
     sBlendMemos.resize(sCurrent.size());
   }
-  BlendMemo& memo = sBlendMemos[it->second];
+  BlendMemo& memo = sBlendMemos[index];
   if (memo.picture == sBlendPicture) {
     swap_begin((memo.matrices ? SwapMatrices : 0) | (memo.proj ? SwapProj : 0) | (memo.colors ? SwapColors : 0) |
                (memo.fog ? SwapFog : 0) | (memo.texMatrices ? SwapTex : 0));
@@ -5815,14 +6129,14 @@ void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
   // on ahead of it (t above 1). At 1 the state already holds the tick's own matrices.
   const float t = sMotion;
   const float lt = sLooks;
-  const auto& turns = sTurns[it->second];
+  const auto& turns = sTurns[index];
   if (t != 1.f && cur.world) {
     // camera=1: blended in world space (where the record's turns were worked out) and put
     // back under the tick's view; place() then puts it under the picture's camera.
     if (sCameraBlend) {
       swap_begin(SwapMatrices);
       const auto& wa = sPrevWorldRecords[cur.match];
-      const auto& wb = sWorldRecords[it->second];
+      const auto& wb = sWorldRecords[index];
       const Affine& view = sRelViews[cur.view];
       for (u32 i = 0; i < MaxPnMtx; ++i) {
         state.pnMtx[i].pos = compose(view, blend_matrix(wa.pos[i], wb.pos[i], turns[i], t));
@@ -6239,6 +6553,51 @@ std::vector<s32> pair_rows(std::span<const Row> previous, std::span<const Row> c
   return pairs_found(was);
 }
 
+bool camera_cuts(float turn, float turnBefore, float gone, float goneBefore, bool apart) {
+  const Tunables was = sTunables;
+  sTunables = Tunables{};
+  const bool cut = camera_cut(turn, turnBefore, gone, goneBefore, [apart] { return apart; });
+  sTunables = was;
+  return cut;
+}
+
+std::vector<s32> uniform_records(std::span<const Uniform> draws, bool standing) {
+  const Tunables was = sTunables;
+  sTunables = Tunables{};
+  sTunables.standing = standing ? 1.f : 0.f;
+  const auto pos = g_gxState.pnMtx[0].pos;
+  const auto decode = [&](bool recording) {
+    std::vector<s32> records;
+    sPrimIndex = 0;
+    sBuildCursor = 0;
+    sStanding = -1;
+    sRecording = recording;
+    sReplaying = !recording;
+    for (const auto& d : draws) {
+      ++sPrimIndex;
+      g_gxState.pnMtx[0].pos = pos;
+      g_gxState.pnMtx[0].pos.m0[3] = d.state;
+      if (recording && d.built) {
+        before_uniform(GX_TRIANGLESTRIP, GX_VTXFMT0, d.vtxCount);
+      } else if (!recording && (d.built || d.rebuilt)) {
+        records.push_back(uniform_record(GX_TRIANGLESTRIP, GX_VTXFMT0, d.vtxCount));
+      }
+    }
+    sRecording = sReplaying = false;
+    return records;
+  };
+  decode(true);
+  const auto records = decode(false);
+  g_gxState.pnMtx[0].pos = pos;
+  sCurrent.clear();
+  sCurrentByHash.clear();
+  sBuilds.clear();
+  sPrimIndex = 0;
+  sStanding = -1;
+  sTunables = was;
+  return records;
+}
+
 } // namespace testing
 
 } // namespace aurora::gx::replay
@@ -6260,6 +6619,7 @@ void aurora_replay_enable(bool enabled) {
     sCurrentByHash = {};
     sDraws = {};
     sPrevDraws = {};
+    sBuilds = {};
     sPositions = {};
     sPrevPositions = {};
     sRaw = {};
@@ -6279,6 +6639,7 @@ void aurora_replay_enable(bool enabled) {
     sViews = {};
     sPrevViews = {};
     sPrevTurns = {};
+    sPrevMoves = {};
     sScreenMoves = {};
     sPrevScreenMoves = {};
     sTaskDraws = {};
@@ -6357,8 +6718,12 @@ void aurora_replay_begin_tick() {
   sWrittenTask = 0;
   sWrittenName = 0;
   sDrawIndex = 0;
+  sPrimIndex = 0;
+  sBuildCursor = 0;
+  sStanding = -1;
   sUvUnpaired = 0;
   sCurrentByHash.clear();
+  sBuilds.clear();
   sCapture.clear();
   sMarks.clear();
   sMarkBytes.clear();
@@ -6423,6 +6788,9 @@ bool aurora_replay_draw_at(float motion, float looks) {
     g_gxState.dirty |= DirtyUniform; // the first draw's uniform is built under the placement
   }
   sDrawIndex = 0;
+  sPrimIndex = 0;
+  sBuildCursor = 0;
+  sStanding = -1;
   ++sBlendPicture;
   sReplaying = true;
   decode(sCapture);
@@ -6625,6 +6993,20 @@ bool aurora_replay_set_tunable(const char* name, float value) {
     sTunables.cutTurnRatio = value;
   } else if (n == "cutturnmax") {
     sTunables.cutTurnMax = value;
+  } else if (n == "standing") {
+    sTunables.standing = value;
+  } else if (n == "cutturnswing") {
+    sTunables.cutTurnSwing = value;
+  } else if (n == "cutopen") {
+    sTunables.cutOpen = value;
+  } else if (n == "cutmove") {
+    sTunables.cutMove = value;
+  } else if (n == "cutmoveratio") {
+    sTunables.cutMoveRatio = value;
+  } else if (n == "placefar") {
+    sTunables.placeFar = value;
+  } else if (n == "placemost") {
+    sTunables.placeMost = value;
   } else if (n == "camerascrew") {
     sTunables.cameraScrew = value;
   } else if (n == "snapjoin") {
