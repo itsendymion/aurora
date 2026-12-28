@@ -111,6 +111,34 @@ extern "C" {
 #define GX_AURORA_REPLAY_TASK 0x0051
 
 /**
+ * Frame replay (aurora_replay_item): the item of the caller's own scene whose draws follow.
+ * Followed by a u32 number (0 none) and a u8, 1 when twelve f32 of the item's 3x4 row-major
+ * model-to-view matrix follow. Changes nothing drawn; only the replay reads it.
+ */
+#define GX_AURORA_REPLAY_ITEM 0x0057
+
+/**
+ * Frame replay (aurora_replay_part): the part of that item whose draws follow. Followed by a
+ * u64 id (0 none) and a u32, its place among the item's parts. Changes nothing drawn; only the
+ * replay reads it.
+ */
+#define GX_AURORA_REPLAY_PART 0x0055
+
+/**
+ * Frame replay (aurora_replay_facing): how the draws that follow were turned toward the camera.
+ * Followed by a u8 (AuroraReplayFacing, 0 not at all) and three f32, the point they turn about in
+ * the space of the view they are drawn under. Changes nothing drawn; only the replay reads it.
+ */
+#define GX_AURORA_REPLAY_FACING 0x0056
+
+/**
+ * Frame replay (aurora_replay_pose): an item drawn once more half way between two ticks. Followed
+ * by a u8 (AuroraReplayPose), and by the u32 item that carries it after AURORA_REPLAY_POSE_WITH. From its begin to its end state commands count and draws are not
+ * made; from a list's begin to its end state commands do not count after it.
+ */
+#define GX_AURORA_REPLAY_POSE 0x0058
+
+/**
  * The draws that follow are (1) or are not (0) the scene's backdrop: a sky or cloud layer
  * drawn round the camera. Followed by a u8. With the normal target on, a backdrop draw
  * writes normal alpha 2/3, so a post pass reading resolved normals (an outline pass) can
@@ -221,6 +249,13 @@ u32 GXNewTexObjId(void);
 void GXSetTexObjIdentity(GXTexObj* obj, u32 id, u32 version);
 u32 GXGetTexObjSourceSize(const GXTexObj* obj);
 u32 GXNewTlutObjId(void);
+/**
+ * The ids the next texture and TLUT objects take. A loaded save state brings back objects with
+ * ids this process may not have reached yet: the counters go on from the higher of the two, so
+ * that no new object gets the id, and with it the cached texture, of a loaded one.
+ */
+void GXGetNextObjIds(u32* texObj, u32* tlutObj);
+void GXRaiseNextObjIds(u32 texObj, u32 tlutObj);
 void GXSetTlutObjIdentity(GXTlutObj* obj, u32 id, u32 version);
 
 /**

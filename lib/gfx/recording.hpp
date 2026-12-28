@@ -24,6 +24,8 @@ void defer_frame_encoding() noexcept;
 // The deferred frame is never shown and every picture of it is drawn again by the replays:
 // encode only its uploads (staging copies), unless it reads anything back.
 void discard_deferred_frame() noexcept;
+// aurora_whole_frame: holds the frame's ops back and, at its end, waits for its pipelines first.
+void whole_frame() noexcept;
 
 namespace testing {
 void suppress_render_worker(bool suppress) noexcept;

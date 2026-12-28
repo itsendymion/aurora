@@ -32,7 +32,8 @@ std::string g_imguiLog{};
 bool g_useSdlRenderer = false;
 
 std::vector<SDL_Texture*> g_sdlTextures;
-std::vector<wgpu::Texture> g_wgpuTextures;
+// Each texture beside the view that is its ImTextureID.
+std::vector<std::pair<ImTextureID, wgpu::Texture>> g_wgpuTextures;
 
 wgpu::Buffer create_texture_upload_buffer(uint32_t width, uint32_t height, const uint8_t* data,
                                           uint32_t copyBytesPerRow) {
@@ -73,6 +74,24 @@ void enqueue_texture_upload(wgpu::Buffer buffer, wgpu::TexelCopyTextureInfo dst,
     auto commandBuffer = encoder.Finish(&commandBufferDesc);
     webgpu::g_queue.Submit(1, &commandBuffer);
   });
+}
+
+void upload_texture(const wgpu::Texture& texture, const uint8_t* data) {
+  const wgpu::TexelCopyTextureInfo dst{
+      .texture = texture,
+  };
+  const wgpu::Extent3D size{
+      .width = texture.GetWidth(),
+      .height = texture.GetHeight(),
+      .depthOrArrayLayers = 1,
+  };
+  const uint32_t copyBytesPerRow = AURORA_ALIGN(size.width * 4, 256);
+  const wgpu::TexelCopyBufferLayout layout{
+      .bytesPerRow = copyBytesPerRow,
+      .rowsPerImage = size.height,
+  };
+  enqueue_texture_upload(create_texture_upload_buffer(size.width, size.height, data, copyBytesPerRow), dst, layout,
+                         size);
 }
 
 input::LayerId g_inputLayer = input::kInvalidLayerId;
@@ -194,6 +213,14 @@ void process_event(const SDL_Event& event) noexcept {
   ImGui_ImplSDL3_ProcessEvent(&renderEvent);
 }
 
+// The backend's pipeline, buffers and font texture, made again. The render worker may still be drawing the last frame
+// with the old ones, and a deferred frame isn't with it yet, so both finish first.
+static void recreate_device_objects() noexcept {
+  sync_game_thread();
+  gfx::render_worker::synchronize();
+  ImGui_ImplWGPU_CreateDeviceObjects();
+}
+
 void new_frame(const AuroraWindowSize& size) noexcept {
   ZoneScoped;
   ImVec2 framebufferScale{
@@ -224,12 +251,12 @@ void new_frame(const AuroraWindowSize& size) noexcept {
   } else {
     if (g_scale != size.scale) {
       if (g_scale > 0.f) {
-        ImGui_ImplWGPU_CreateDeviceObjects();
+        recreate_device_objects();
       }
       g_scale = size.scale;
     }
     if (!ImGui::GetIO().Fonts->IsBuilt()) {
-      ImGui_ImplWGPU_CreateDeviceObjects();
+      recreate_device_objects();
     }
     ImGui_ImplWGPU_NewFrame();
   }
@@ -311,20 +338,25 @@ ImTextureID add_texture(uint32_t width, uint32_t height, const uint8_t* data) no
   };
   auto texture = webgpu::g_device.CreateTexture(&textureDescriptor);
   auto textureView = texture.CreateView(&textureViewDescriptor);
-  {
-    const wgpu::TexelCopyTextureInfo dstView{
-        .texture = texture,
-    };
-    const uint32_t copyBytesPerRow = AURORA_ALIGN(width * 4, 256);
-    const wgpu::TexelCopyBufferLayout dataLayout{
-        .bytesPerRow = copyBytesPerRow,
-        .rowsPerImage = height,
-    };
-    enqueue_texture_upload(create_texture_upload_buffer(width, height, data, copyBytesPerRow), dstView, dataLayout,
-                           size);
+  const auto id = reinterpret_cast<ImTextureID>(textureView.MoveToCHandle());
+  upload_texture(texture, data);
+  g_wgpuTextures.emplace_back(id, std::move(texture));
+  return id;
+}
+
+bool update_texture(ImTextureID id, const uint8_t* data) noexcept {
+  for (SDL_Texture* texture : g_sdlTextures) {
+    if (reinterpret_cast<ImTextureID>(texture) == id) {
+      return SDL_UpdateTexture(texture, nullptr, data, texture->w * 4);
+    }
   }
-  g_wgpuTextures.push_back(texture);
-  return reinterpret_cast<ImTextureID>(textureView.MoveToCHandle());
+  for (const auto& [view, texture] : g_wgpuTextures) {
+    if (view == id) {
+      upload_texture(texture, data);
+      return true;
+    }
+  }
+  return false;
 }
 } // namespace aurora::imgui
 
@@ -332,5 +364,8 @@ ImTextureID add_texture(uint32_t width, uint32_t height, const uint8_t* data) no
 extern "C" {
 ImTextureID aurora_imgui_add_texture(uint32_t width, uint32_t height, const void* rgba8) {
   return aurora::imgui::add_texture(width, height, static_cast<const uint8_t*>(rgba8));
+}
+bool aurora_imgui_update_texture(ImTextureID texture, const void* rgba8) {
+  return aurora::imgui::update_texture(texture, static_cast<const uint8_t*>(rgba8));
 }
 }

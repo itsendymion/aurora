@@ -56,6 +56,12 @@ void aurora_set_texture_filtering(AuroraTextureFilter filter, uint16_t anisotrop
 // them on for the frame after it, whose draws all need pipelines for the new target.
 void aurora_want_normals();
 
+// The frame being recorded, or the next one to begin, is drawn whole (skies-eternal fork change):
+// at its end it waits for the pipelines its draws asked for, at most 10 seconds, before any of its
+// passes is encoded. A draw whose pipeline is still compiling is otherwise left out, which shows
+// when a game changes its whole scene from one frame to the next and little is cached.
+void aurora_whole_frame();
+
 // Whether a draw of the frame being recorded wanted a pipeline that was still compiling
 // (skies-eternal fork change), so that it may be left out of the picture: for a game that would
 // rather not show such a picture. Read after the draws and before the frame's end. False once the
@@ -154,6 +160,24 @@ typedef struct {
   uint32_t drawsUnderView;
   // Uniform builds a replay placed (another camera, a moved or hidden task), all replays so far.
   uint32_t drawsPlaced;
+  // Items (aurora_replay_item_pairs), the last closed tick: position draws made in one, and of
+  // those the ones paired by it, and the ones it paired that were then too far apart; matrix
+  // sets of one item, and of those the ones paired by it. All 0 when the tick's items were ignored.
+  uint32_t drawsInItem;
+  uint32_t drawsByItem;
+  uint32_t drawsItemFar;
+  uint32_t recordsInItem;
+  uint32_t recordsByItem;
+  // Draws and matrix sets of the last closed tick with a pose half way (aurora_replay_pose), and
+  // those a replay took through it, all replays so far.
+  uint32_t posedDraws;
+  uint32_t drawsPosed;
+  // Uniform builds a replay turned toward another camera (aurora_replay_facing), all replays so far.
+  uint32_t drawsFaced;
+  // Uniform builds whose light, ambient or fog a replay changed (aurora_replay_relight), and draws
+  // whose vertex colours it did (aurora_replay_recolor_task), all replays so far.
+  uint32_t drawsRelit;
+  uint32_t drawsRecolored;
 } AuroraReplayStats;
 
 void aurora_replay_enable(bool enabled);
@@ -183,6 +207,77 @@ void aurora_replay_view(const float* view);
 // aurora_replay_task, while a tick is kept: the task whose draws follow (any non-zero id the
 // caller chooses; 0 none), until the next call.
 void aurora_replay_task(uint64_t task);
+// Items: for a caller that keeps a scene of its own and knows which thing each draw is of, so
+// the pairs do not have to be guessed from the draws (skies-eternal's docs/design/scene.md).
+//
+// aurora_replay_item, while a tick is kept: the item whose draws follow (its number in the
+// tick, 1 and up; 0 none), until the next call. `matrix` is what the item is drawn through
+// (model to view, 3x4 row major), so that its draws can be told apart by their places in it
+// whatever the item did since the tick before; NULL when it is not known, or was given with
+// the item's number before.
+void aurora_replay_item(uint32_t item, const float* matrix);
+// aurora_replay_part, while a tick is kept: the part of that item whose draws follow (a model
+// of its tree, say), until the next call or the next item. `part` is an id that stays the
+// part's own from tick to tick (its address; 0 none), and a draw of a part pairs only with a
+// draw of the same part: parts leave an item and come back as the camera sees them. `order` is
+// the draws' place in the item in the order the caller made them, for those that reach the
+// stream in another order (display lists called in another order than recorded). While a
+// display list is being recorded the call is kept beside it, since the buffer is the game's and
+// sized for the console, and takes effect at that place when the list is called in the tick.
+void aurora_replay_part(uint64_t part, uint32_t order);
+// aurora_replay_pose, while a tick is kept: an item posed at the moment half way between the last
+// tick and this one, for a caller that can pose its things at any moment (an animation has a
+// pose between two of its frames; the two ticks' places of a vertex only have a line between
+// them, which a swung arm is nowhere near). Call it with AURORA_REPLAY_POSE_BEGIN, then
+// aurora_replay_item, draw the item as it is half way but through the matrix it has in this
+// tick, and end it with AURORA_REPLAY_POSE_END; then draw the item as the tick has it, under the
+// same number. The draws of the pose are not made. A replay takes each of the item's draws from
+// the previous tick through the same draw of the pose to this tick; a draw with no counterpart
+// in the pose blends as it would without. A display list the pose records is to be called at
+// once, between AURORA_REPLAY_POSE_LIST and AURORA_REPLAY_POSE_LIST_END (what it leaves of the
+// state is then put back), and not again with the tick's own lists. False when no tick is kept: draw no pose.
+typedef enum AuroraReplayPose {
+  AURORA_REPLAY_POSE_END = 0,
+  AURORA_REPLAY_POSE_BEGIN = 1,
+  AURORA_REPLAY_POSE_LIST = 2,
+  AURORA_REPLAY_POSE_LIST_END = 3,
+  AURORA_REPLAY_POSE_WITH = 4, // aurora_replay_pose_with
+} AuroraReplayPose;
+bool aurora_replay_pose(AuroraReplayPose what);
+// aurora_replay_pose_with, after AURORA_REPLAY_POSE_BEGIN: the thing being posed is carried by
+// another item of this tick (a sword in a hand), which stood posed under its own matrix of this
+// tick when it gave the place this pose is drawn at. The pose is then half way where that item
+// is, not where the thing's own two matrices would put it.
+// Outside a pose, after aurora_replay_item: that item is carried by the other in this tick and was in the last, and
+// neither has a pose. When the carrier turns round and is held in the tick's shape, so is what it carries.
+void aurora_replay_pose_with(uint32_t item);
+// aurora_replay_facing, while a tick is kept: the draws that follow were turned toward the
+// camera when they were made (a flame's flat picture, a spark), until the next call. A replay
+// under another camera (aurora_replay_set_camera) then turns them toward that one, about
+// `pivot`: a point in the space of the view they are drawn under (NULL with
+// AURORA_REPLAY_FACING_NONE). Under the tick's own camera they are drawn as the tick has them.
+// While a display list is being recorded the call is kept beside it, as aurora_replay_part's is, and counts when the list is called; what the list gave last holds
+// after it, as the matrices it loaded do.
+typedef enum AuroraReplayFacing {
+  AURORA_REPLAY_FACING_NONE = 0,
+  AURORA_REPLAY_FACING_CAMERA = 1,  // square to the camera's direction, its up as near the world's as it can be
+  AURORA_REPLAY_FACING_UPRIGHT = 2, // turned about the world's up axis (y) alone
+  AURORA_REPLAY_FACING_EYE = 3,     // square to the line to the camera's eye, its up as FACING_CAMERA's
+} AuroraReplayFacing;
+void aurora_replay_facing(AuroraReplayFacing facing, const float* pivot);
+// Before aurora_end_frame_hidden: which item of the previous tick each of this tick's is.
+// previous[i] is for item i + 1: the previous tick's number for it, or 0 when it is new. A
+// draw of an item then pairs only with a draw of the item's own previous one, in the order
+// drawn, and a new item's draws are drawn as the tick has them. Draws in screen space pair as
+// without items. `tick` is the caller's number for the tick: items count only when the tick
+// kept before was given its pairs too, under the number before this one; otherwise every draw
+// pairs as if it had none.
+void aurora_replay_item_pairs(uint32_t tick, const uint32_t* previous, uint32_t count);
+// Added to previous[i]: item i + 1 is new, a piece come in at the front of a row (the newest quad of a
+// blade's trail), and `previous` is the previous tick's front piece, one quad, which another item of this
+// tick continues. The new piece grows out of that one's front edge, where it would otherwise stand
+// whole ahead of what the row comes from.
+#define AURORA_REPLAY_ITEM_GROWS 0x80000000u
 // aurora_replay_name, while a tick is kept: the draws that follow are pieces of one thing, in an order of
 // their own that does not change, until the next call; 0: of nothing named. The caller gives a thing the same
 // name (any non-zero id) in every tick it lives, and never to another; a thing drawn in several goes, in any
@@ -193,16 +288,42 @@ void aurora_replay_name(uint64_t name, uint32_t part);
 // Added to the part: the draws keep the name where they write depth too. Without it such a draw is taken for a
 // solid thing's, which pairs well enough without a name.
 #define AURORA_REPLAY_PART_ANY_DEPTH 0x80000000u
+// Added to the part: the thing is a row of quads that new ones join at the front, each with a number below the
+// rest, while the oldest go. Its pieces pair by their numbers although they are not the ones it had, and the
+// new ones grow as AURORA_REPLAY_ITEM_GROWS says. Parts without it in the same thing keep to their numbers.
+#define AURORA_REPLAY_PART_SLIDES 0x40000000u
 // For the kept tick's replays (cleared when the next tick begins): leave out a task's draws,
 // or draw them moved by `world` (3x4 row major, applied in world space before the camera;
 // null stops). Only draws under a view can move.
 void aurora_replay_hide_task(uint64_t task, bool hidden);
 void aurora_replay_move_task(uint64_t task, const float* world);
+// ... and draw a task's draws as the tick has them, whatever the blend (a HUD that runs at another
+// rate than the scene); 0 for the draws made in no task.
+void aurora_replay_still_task(uint64_t task);
+// For the kept tick's replays (cleared when the next tick begins): the task's draws are one
+// body's, which stood at `previous` in the tick kept before (null: not known, or it jumped)
+// and stands at `current` in this one, and is to be shown at `shown` (model to world, 3x4 row
+// major; null for the last two stops). What the body does in its own space (a propeller, a
+// flapping sail) goes on by `motion` (as aurora_replay_draw_at's: 0 is as it was in the tick
+// before, 1 as it is in this one, below 0 the replay's own); where it is comes from `shown`
+// alone. So a body can be shown ahead of the tick while its limbs run between two ticks that
+// happened, with no guess at a pose to come. Needs
+// the camera taken out of the paired draws (the tunable camera=1). Only draws under a view
+// are placed, and the lights stay in the world. Goes before aurora_replay_move_task for the same task.
+void aurora_replay_pose_task(uint64_t task, const float* previous, const float* current, const float* shown,
+                             float motion);
 // For the replays from now on: draw the draws under the kept tick's last view as if the
 // camera were `view` (world to view, 3x4 row major; null: the replay's own camera). The tick's
 // own view leaves every draw exactly as it is. Lights move with the camera; the projection
 // does not change.
 void aurora_replay_set_camera(const float* view);
+// For ticks kept some game time apart, whose replays are always given their camera
+// (aurora_replay_set_camera): from the next tick kept on, blend what is drawn where it stands in
+// the world, with the camera's move between the two ticks taken out (as the tunable camera=1
+// does), and never take that move, however far, for a cut. Things that did jump are still drawn
+// as the tick has them, and nothing is blended from what another task (aurora_replay_task) drew.
+// False goes back to the tunables.
+void aurora_replay_camera_apart(bool apart);
 // For the replays from now on: draws under the kept tick's last view with a perspective
 // projection have it scaled about the screen's centre by `zoom` (above 1 narrows the field of
 // view), and their far plane and perspective fog moved `reach` further out, the near plane
@@ -214,9 +335,56 @@ void aurora_replay_set_lens(float zoom, float reach);
 // a task's 2D (the HUD, a full-screen tint, a shadow's finishing pass) is left to
 // aurora_replay_hide_task. False draws them again.
 void aurora_replay_hide_2d(bool hidden);
+// Inside a mark's callback (aurora_replay_mark), for a pass that draws by the camera: `view`, the
+// turn of the tick's last view (3x3 row major, world to view), becomes that of the picture's
+// camera, and `projection`, the tick's perspective (4x4 row major), takes the lens in force
+// (aurora_replay_set_lens). Both are left alone where the picture has the tick's; either may be
+// NULL. False outside a replay.
+bool aurora_replay_picture(float* view, float* projection);
+// ... and for a pass that keeps its own view of the tick: `move` (3x4 row major) takes a point in
+// the space of the tick's last view to the space of the picture's camera (aurora_replay_set_camera).
+// False, with `move` left alone, outside a replay and where the picture has the tick's camera.
+bool aurora_replay_picture_move(float* move);
+// For the kept tick's replays: the scene's light and fog changed to what they would be at another
+// time of day. A draw's fog of the colour fogWas takes fog; hardware light 0, where it has the
+// colour lightWas, takes light, and shines from `toward` (a unit vector in the world, to the
+// light), kept as far off as the tick has it. A draw lit from elsewhere than towardWas is of an
+// object that turned the light with itself, and its new light takes the same turn. Every ambient colour of a perspective draw is
+// multiplied by `ambient`. Colours are 0 to 1. NULL draws the tick as it was lit. What a task
+// writes into its vertices goes by aurora_replay_recolor_task.
+typedef struct {
+  float fogWas[3];
+  float fog[3];
+  float lightWas[3];
+  float light[3];
+  float towardWas[3]; // where the tick's light shines from, in the world; 0 for not known
+  float toward[3];
+  float ambient[3];
+} AuroraReplayRelight;
+void aurora_replay_relight(const AuroraReplayRelight* relight);
+// ... the vertex colours of one task's draws that have their positions in the stream: each
+// channel (r, g, b, a) times scale plus offset, held to 0 to 1. A colour carried in texture
+// coordinates, as a Ninja model's can be (blue and green, then red and alpha), counts too. NULL leaves them as they were.
+// Forgotten when the next tick opens, as aurora_replay_hide_task's are.
+typedef struct {
+  float scale[4];
+  float offset[4];
+} AuroraReplayRecolor;
+void aurora_replay_recolor_task(uint64_t task, const AuroraReplayRecolor* recolor);
 // Draws the task made in the last closed tick.
 uint32_t aurora_replay_task_draws(uint64_t task);
+// Small flat draws (at most 8 vertices) the task made in the last closed tick that stood square
+// to the camera, or to the line to its eye, with no aurora_replay_facing: the likely ones to be
+// missing it. A wall seen head on counts too. Counted only with the tunable facecheck=1.
+uint32_t aurora_replay_task_unmarked(uint64_t task);
 void aurora_replay_end_tick();
+// aurora_replay_end_tick for a tick that is to stay on screen while the game goes on with other
+// work: until the next aurora_replay_begin_tick (the frames between keep no stream of their own)
+// aurora_replay_draw_under draws it, blended as aurora_replay_draw_at does, into the frame the
+// game is drawing, over what is there and under what comes after. The game's own state is as it
+// was afterwards. False when the tick cannot be drawn; part of it may then be in the frame.
+void aurora_replay_rest_tick();
+bool aurora_replay_draw_under(float motion, float looks);
 // Whether the last closed tick's first decode read game memory overlapping [data, data +
 // size) (vertex arrays, indexed matrix loads, textures, TLUTs), so its replays would read
 // it again: a block the game freed during the tick matters only if this is true.
@@ -261,7 +429,8 @@ void aurora_replay_mark(AuroraReplayMarkCallback callback, const void* data, siz
 // element), rigid (the residual a turning draw may have, 0 never turns), rigidmin (degrees),
 // colors (0 leaves colours, fog and texture matrices unblended), colormax, texjump (also for
 // texture coordinates in the stream), uvs (0 leaves texture coordinates in the stream
-// unblended), crossfade (1 cross-fades additive flipbooks; off by default), debug.
+// unblended), crossfade (1 cross-fades additive flipbooks; off by default), items (0 ignores
+// the caller's items), debug.
 bool aurora_replay_set_tunable(const char* name, float value);
 const AuroraReplayStats* aurora_replay_stats();
 

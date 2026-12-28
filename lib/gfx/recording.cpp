@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +66,7 @@ struct FrameRecorder {
   bool deferEncode = false;     // defer_frame_encoding: ops wait for the frame's end
   uint32_t deferredFrom = 0;    // the first op held back
   bool discardDeferred = false; // discard_deferred_frame
+  bool wholeFrame = false;      // aurora_whole_frame: this frame, or the next to begin
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> debugGroupStack;
 #endif
@@ -795,7 +797,13 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.cachedScissor = gx::map_logical_scissor(gx::g_gxState.logicalScissor);
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
+  if (g_recorder.wholeFrame) {
+    defer_frame_encoding();
+  }
 }
+
+// How long aurora_whole_frame's frame waits for its pipelines at most.
+constexpr std::chrono::milliseconds WholeFrameLimit{10000};
 
 // Whether a frame's ops read anything back to the CPU (a capture, a readback task), which
 // needs its passes drawn.
@@ -837,6 +845,10 @@ void flush_deferred_ops(FramePacket& frame) {
 
 RecordedFrame end_recording() {
   CHECK(g_recorder.active(), "No active recording session");
+  if (g_recorder.wholeFrame) {
+    g_recorder.wholeFrame = false;
+    wait_requested_pipelines(WholeFrameLimit);
+  }
   flush_deferred_ops(g_recorder.frame());
   AURORA_ASSERT(!g_recorder.inOffscreen, "end_frame called while offscreen rendering is active");
   AURORA_ASSERT(g_recorder.currentRenderPass == UINT32_MAX,
@@ -884,6 +896,12 @@ void shutdown_recording() {
   g_recorder.normalRequested = false;
   g_recorder.deferEncode = false;
   g_recorder.discardDeferred = false;
+  g_recorder.wholeFrame = false;
+}
+
+void whole_frame() noexcept {
+  g_recorder.wholeFrame = true;
+  defer_frame_encoding(); // without an open frame, begin_recording does it
 }
 
 void defer_frame_encoding() noexcept {
@@ -1520,6 +1538,11 @@ void push_debug_group(std::string label) {
 } // namespace aurora::gfx
 
 void aurora_want_normals() { aurora::gfx::g_recorder.normalRequested = true; }
+
+void aurora_whole_frame() {
+  aurora::sync_game_thread(); // the recorder is the deferred frame's until it is finished
+  aurora::gfx::detail::whole_frame();
+}
 
 void push_debug_group(const char* label) {
 #ifdef AURORA_GFX_DEBUG_GROUPS

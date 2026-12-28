@@ -2,6 +2,7 @@
 #include "__gx.h"
 
 #include "../../gx/fifo.hpp"
+#include "../../gx/replay.hpp"
 
 #include <cstring>
 
@@ -25,6 +26,7 @@ void GXBeginDisplayList(void* list, u32 size) {
 
   // Redirect FIFO writes to the user-provided buffer
   aurora::gx::fifo::begin_display_list(static_cast<u8*>(list), size);
+  aurora::gx::replay::list_begin(list);
 }
 
 u32 GXEndDisplayList() {
@@ -58,7 +60,9 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
   }
 
   // Write display list contents to the FIFO
-  aurora::gx::fifo::write_data(data, nbytes);
+  if (!aurora::gx::replay::list_call(data, nbytes)) {
+    aurora::gx::fifo::write_data(data, nbytes);
+  }
   aurora::gx::fifo::publish();
 }
 

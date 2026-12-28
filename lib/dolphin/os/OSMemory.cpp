@@ -4,9 +4,15 @@
 #include <Windows.h>
 #endif
 
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
 #include "fmt/base.h"
 
 #include <cassert>
+#include <cstdint>
+#include <cstdlib>
 
 #include "internal.hpp"
 #include <dolphin/os.h>
@@ -138,6 +144,29 @@ static void* AllocMEM1(u32 size) {
 }
 #else
 static void* AllocMEM1(u32 size) {
+#if INTPTR_MAX > INT32_MAX
+  // The same address in every run where the system allows it, so that a saved state's pointers
+  // into MEM1 still hold (a hint: another is picked when something is there).
+  // AURORA_MEM1_BASE overrides it.
+  const char* env = std::getenv("AURORA_MEM1_BASE");
+#ifdef __ANDROID__
+  constexpr uintptr_t place = 0x2180000000ull; // many devices' address space ends at 2^39
+#else
+  constexpr uintptr_t place = 0x30080000000ull;
+#endif
+  const uintptr_t base = env != nullptr ? std::strtoull(env, nullptr, 0) : place;
+#ifdef _WIN32
+  void* result = VirtualAlloc(reinterpret_cast<void*>(base), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (result != nullptr) {
+    return result;
+  }
+#else
+  void* result = mmap(reinterpret_cast<void*>(base), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (result != MAP_FAILED) {
+    return result;
+  }
+#endif
+#endif
   return calloc(1, size);
 }
 #endif

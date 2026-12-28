@@ -1145,6 +1145,11 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       handle_draw_overrun(totalVtxBytes, reader);
     }
 
+  if (replay::posing())
+    UNLIKELY {
+      replay::pose_draw(prim, fmt, vtxCount, vtxSize, reader.take(totalVtxBytes).data());
+      return;
+    }
   note_glow_stack();
   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
   const auto vertexData = reader.take(totalVtxBytes);
@@ -1599,6 +1604,12 @@ void handle_aurora(ByteReader& reader) noexcept {
     AURORA_ASSERT(prim == GX_TRIANGLES, "GX_AURORA_DRAW_INDEXED: primitive must be GX_TRIANGLES, got {}",
                   static_cast<u32>(prim));
     const size_t idxBytes = static_cast<size_t>(indexCount) * sizeof(u16);
+    if (replay::posing()) {
+      reader.take(idxBytes);
+      const u32 size = g_gxState.lastVtxFmt == fmt ? g_gxState.lastVtxSize : calc_vtx_size(fmt);
+      replay::pose_draw(prim, fmt, vtxCount, size, reader.take(static_cast<size_t>(vtxCount) * size).data());
+      return;
+    }
     // Index data is always host-endian; push it to the GPU buffer as-is
     const auto indexData = reader.take(idxBytes);
     const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
@@ -1639,6 +1650,34 @@ void handle_aurora(ByteReader& reader) noexcept {
   } else if (subCmd == GX_AURORA_REPLAY_TASK) {
     trace_hash::stream_pointer(reader.offset());
     replay::on_task(reader.read<u64>());
+  } else if (subCmd == GX_AURORA_REPLAY_ITEM) {
+    const u32 item = reader.read<u32>();
+    std::array<f32, 12> matrix{};
+    const bool has = reader.read<u8>() != 0;
+    if (has) {
+      for (auto& v : matrix) {
+        v = reader.read<f32>();
+      }
+    }
+    replay::on_item(item, has ? matrix.data() : nullptr);
+  } else if (subCmd == GX_AURORA_REPLAY_PART) {
+    trace_hash::stream_pointer(reader.offset());
+    const u64 part = reader.read<u64>();
+    replay::on_part(part, reader.read<u32>());
+  } else if (subCmd == GX_AURORA_REPLAY_POSE) {
+    const u8 what = reader.read<u8>();
+    if (what == AURORA_REPLAY_POSE_WITH) {
+      replay::on_pose_with(reader.read<u32>());
+    } else {
+      replay::on_pose(what);
+    }
+  } else if (subCmd == GX_AURORA_REPLAY_FACING) {
+    const u8 facing = reader.read<u8>();
+    std::array<f32, 3> pivot{};
+    for (auto& v : pivot) {
+      v = reader.read<f32>();
+    }
+    replay::on_facing(facing, pivot.data());
   } else if (subCmd == GX_AURORA_REPLAY_NAME) {
     // Left out of the stream's hash whole, opcode and all: it is no part of what the game drew.
     constexpr size_t opcode = sizeof(u8) + sizeof(u16);
@@ -1671,7 +1710,7 @@ void clear_draw_cache() noexcept {
 }
 
 namespace {
-std::array<DrawCache, 2> sSavedDrawCache;
+std::array<DrawCache, 3> sSavedDrawCache; // a kept tick's start and end, and a frame a replay is drawn into
 } // namespace
 
 void set_merge_small_draws(bool enabled) noexcept { sMergeSmallDrawsSetting.store(enabled, std::memory_order_relaxed); }

@@ -349,6 +349,15 @@ const void* array_bytes(GXAttr, GXVtxFmt, AttrArray& array, u32& size) noexcept 
 }
 void on_view(const float*) noexcept {}
 void on_task(u64) noexcept {}
+void on_item(u32, const float*) noexcept {}
+void on_part(u64, u32) noexcept {}
+void on_facing(u8, const float*) noexcept {}
+void on_pose(u8) noexcept {}
+void on_pose_with(u32) noexcept {}
+bool posing() noexcept { return false; }
+void pose_draw(GXPrimitive, GXVtxFmt, u16, u32, const u8*) noexcept {}
+void list_begin(const void*) noexcept {}
+bool list_call(const void*, u32) noexcept { return false; }
 void on_name(u64, u32) noexcept {}
 void before_uniform(GXPrimitive, GXVtxFmt, u16) noexcept {}
 void after_uniform() noexcept {}

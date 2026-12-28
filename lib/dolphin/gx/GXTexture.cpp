@@ -341,6 +341,16 @@ void GXInitTlutObjData(GXTlutObj* obj_, const void* data) {
 
 u32 GXNewTlutObjId() { return next_tlut_obj_id(); }
 
+void GXGetNextObjIds(u32* texObj, u32* tlutObj) {
+  *texObj = sNextTexObjId;
+  *tlutObj = sNextTlutObjId;
+}
+
+void GXRaiseNextObjIds(u32 texObj, u32 tlutObj) {
+  sNextTexObjId = std::max(sNextTexObjId, texObj);
+  sNextTlutObjId = std::max(sNextTlutObjId, tlutObj);
+}
+
 void GXSetTlutObjIdentity(GXTlutObj* obj_, u32 id, u32 version) {
   auto* obj = reinterpret_cast<GXTlutObj_*>(obj_);
   obj->tlutObjId = id;

@@ -13,6 +13,7 @@
 
 #include <aurora/aurora.h>
 #include <aurora/gfx.h>
+#include <dolphin/gx/GXManage.h>
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -57,6 +59,8 @@ struct Key {
   }
 };
 
+constexpr float IdentityMatrix[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+
 struct Matrices {
   std::array<Mat3x4<float>, MaxPnMtx> pos;
   std::array<Mat3x4<float>, MaxPnMtx> nrm;
@@ -80,6 +84,9 @@ struct Look {
   std::array<Mat3x4<float>, MaxPTTexMtx> ptTexMtxs;
 };
 
+// A record's item when draws of more than one item (or of an item and of none) share it.
+constexpr u32 SharedItem = ~0u;
+
 // One uniform build of the first decode.
 struct Record {
   Key key;
@@ -87,14 +94,17 @@ struct Record {
   Look look;
   s32 match = -1; // index of the previous tick's record it blends from
   s32 view = -1;  // the view it was drawn under (index in sViews), -1 none
+  u32 item = 0;   // the item it was drawn in (aurora_replay_item), 0 none, SharedItem several
+  u64 part = 0;   // the part of the item (aurora_replay_part), 0 none or several
   bool world = false; // set when the tick closes (camera=1): blended in world space
+  s32 pose = -1;      // the half-way pose of the draw it was first used for (index in sPoseDraws), -1 none
   // The textures its TEV stages sample: records under one key pair with the same textures
   // first (match()).
   u64 textures = 0;
   // The name of the thing it was drawn for (aurora_replay_name), 0 none, or when another thing drew with it too
   // (sSharedNames), and which piece of the thing drew with it first.
   u64 name = 0;
-  u32 part = 0;
+  u32 namePart = 0;
   // debug=1: what else the draw read, to find what changes between ticks that is not
   // blended (indexed texture coordinates, indexed colours).
   u64 uvData = 0;
@@ -119,7 +129,13 @@ struct DrawKey {
   }
 };
 
-constexpr u32 PartShift = 12; // of DrawRecord::part: a list draws fewer than 4,096 pieces
+constexpr u32 PartShift = 12; // of DrawRecord::namePart: a list draws fewer than 4,096 pieces
+
+enum LensHold : u8 {
+  LensClear, // nowhere: blended
+  LensNow,   // where this tick has them
+  LensThen,  // ... or the previous one
+};
 
 struct DrawRecord {
   DrawKey key;
@@ -132,11 +148,20 @@ struct DrawRecord {
   float radius = 0.f;
   s32 match = -1;
   s32 view = -1;      // the view it was drawn under (index in sViews), -1 none
+  u32 item = 0;       // the item it was drawn in (aurora_replay_item), 0 none
+  u64 task = 0;       // the task that drew it (aurora_replay_task), 0 none
+  u32 order = 0;      // its place among the item's parts, as the caller made them
+  u32 place = 0;      // its place among all of the tick's draws (sPrimIndex): tells its uniform's record (sBuilds)
+  u64 part = 0;       // the part of the item (aurora_replay_part), 0 none
   bool identity = false; // drawn with the identity (positions already in view space)
   bool inWorld = false; // set when the tick closes (camera=1): its positions are in sWorldPositions
   bool world = false; // ... and it blends with its match there
+  s32 pose = -1;      // the same draw half way between the ticks (index in sPoseDraws), -1 none
   u64 name = 0;       // the name of what it is a piece of (aurora_replay_name), 0 none
-  u32 part = 0;       // which of that thing's draws it is
+  u32 namePart = 0;   // which of that thing's draws it is
+  bool madeUp = false; // the last tick never drew it: stood_still or made_up_quad did, and it says nothing of it
+
+  bool slides = false; // ... which is a row that new pieces join at the front (AURORA_REPLAY_PART_SLIDES)
   u64 posHash = 0;   // its positions' values: a draw that did not move has the same
   u32 raw = 0;       // first byte of its vertices in sRaw (or sPrevRaw)
   u8 clrCount = 0;   // colours in the stream (GX_DIRECT), 0 to 2
@@ -162,6 +187,12 @@ struct DrawRecord {
   u32 texFirst = 0; // an additive draw's textures in sDrawTextures (or sPrevDrawTextures)
   u8 texCount = 0;
   bool additive = false; // added onto what is drawn (blend destination factor one)
+  bool solid = false;    // writes depth
+  bool sheer = false;    // seen through: laid over what is drawn by its alpha, and writes no depth
+  u8 cull = GX_CULL_NONE; // the faces it leaves out (GXCullMode)
+  float nearPlane = 0.f; // how far before the eye its projection cuts, 0 when it has no such plane (orthographic)
+  float slope[2] = {};   // half the width and height of what that projection shows, one unit before the eye
+  u8 lens = LensClear;   // set when the tick closes: where its positions are held (lens_hold)
   // Set when the tick closes, for a paired draw: how its texture coordinates changed.
   u8 uvMode = 0;
 };
@@ -190,6 +221,30 @@ struct Tunables {
   // false one only shows a tick at 30.
   float cutMin = 8.f;
   float cutFraction = 0.3f;
+  // ... and so is one where more than this share of what is drawn under a view is of items that drew nothing in the last
+  // tick (new_share) and the camera turns more than cutNewTurn degrees or goes more than cutNewMove units. A new shot's
+  // items have no last place to be turned away from, so cutFraction misses it, and they were seen from a camera half way
+  // between the two shots (session 37, ticks 26736, 26961 and 43093; an arena back from black with a tiny enemy,
+  // moves0123, 12336). The camera's last step says nothing: a cut may follow a cut, or a flash. Over 222,898 ticks of
+  // five sessions that are no cut, 4 are taken for one, each a picture held for a tick. 0: off.
+  float cutNew = 0.5f;
+  float cutNewTurn = 2.f;
+  float cutNewMove = 20.f;
+  // Less than half will do when nothing that goes on stood still in the world: in a camera's own move the place it is in does.
+  // From a black scene back to the room, only the four characters went on, three of them put in another place, and half way
+  // they stood sunk in the floor (moves0145, tick 7532: 0.337 new). 0: off.
+  float cutNewPlace = 0.f;
+  // ... or when a body went further in the world than this many times its size (body_steps). 0 off.
+  float cutNewJump = 0.8f;
+  float cutNewJumpShare = 0.15f; // ... with a new share over this when the camera stands still (put_elsewhere)
+  float cutNewJumpAfter = 0.5f;  // ... this many times in the tick after a new shot, when not 0
+  float cutNewJumpFar = 20.f; // ... and further than this many units: a small one's own size is soon gone
+  // ... and so is one between which the camera goes through a solid thing, when more of the picture by this share shows
+  // the thing from inside on the way than in either (goes_inside): the inside of a guard's helmet filled a picture (the
+  // opening, tick 22016: 0.255). Of eight such pictures in six sessions (242,000 ticks) it finds seven, the least at 0.099,
+  // and holds eleven that were good. 0: off.
+  float cutInside = 0.09f;
+  float cutLog = 0.f; // 1: a line a tick with that share, the camera's step and whether the tick is a cut
   // ... and so is one where a view's camera turns by more than cutTurn degrees and more than
   // cutTurnRatio times its turn in the tick before: a pan, however fast, gathers speed over
   // ticks (Nasrad's swing behind Vyse, session 30, 5 to 16 degrees a tick in steps of under
@@ -271,6 +326,9 @@ struct Tunables {
   // 1 puts every draw under a view through the picture's camera even when that camera is the
   // view itself (a check that the placement is exact to rounding); 0 leaves those draws alone.
   float forceView = 0.f;
+  // Counts the small flat draws that stand square to the camera with no facing given
+  // (aurora_replay_task_unmarked).
+  float faceCheck = 0.f;
   // 1 weighs a pair of records, or of draws left after the runs, under the same view by the
   // nearer of where the previous one stood on screen and where it would stand now had it stood
   // still in the world while the camera moved (this view after the inverse of the last one):
@@ -333,10 +391,65 @@ struct Tunables {
   // 0 lets each strip that turned as a rigid body turn along its own arc; otherwise strips that
   // share a vertex in both ticks and would part it half way blend straight (settle_seams).
   float seams = 1.f;
+  // 0 blends a sheet of light that goes past the lens between the ticks; otherwise it is held where one of them has it
+  // (lens_hold).
+  float lens = 1.f;
+  // 1 holds a see-through sheet that faces the camera (a cloud's puff) where the tick has it when it goes past the lens
+  // between the ticks; 2 only when half way it covers much more of the picture than in either; 0 blends it (puff_hold).
+  float lensPuff = 1.f;
+  // 0 blends light laid over the picture whatever is laid over it with it; otherwise not while one begins or ends on
+  // the same place (match_draws).
+  float overlays = 1.f;
+  // 0 blends the depth of flat (orthographic) draws; otherwise they keep the tick's (blended_vertices).
+  float layers = 1.f;
   // 0 counts a run's length from the pair it grows from; otherwise from the pairs in a row
   // before it, whichever pass took them, so a run of still scenery picks up again past draws new
   // in view (match_draws).
   float runFromStill = 1.f;
+  // 0 ignores the caller's items (aurora_replay_item): every draw pairs as if it had none.
+  float items = 1.f;
+  // 0 judges each of an item's draws by its own move; otherwise an item of which only some went too far
+  // is blended whole when at least this share of them went less far, and not at all otherwise (settle_split_items).
+  float itemWhole = 0.1f;
+  // An item that hangs on another (aurora_replay_pose_with) is blended whole with fewer near enough too, or none, when
+  // what carries it is blended and none of its draws went further than this many times the limit; 0 judges it by
+  // itself (settle_split_items). The limit grows with the distance, so something put far aside may go only twice it.
+  float itemCarried = 1.5f;
+  // 0 judges how far an item's matrix sets went as drawn; otherwise also with the camera's move taken out, as its draws
+  // are (match).
+  float itemCamera = 1.f;
+  // The share of an item's paired draws, those with a pose half way left out, that have to turn round (snapturn) for
+  // the whole item to be held where it stands in the tick (held_whole). 0 holds the draws that turned and no others.
+  float snapItem = 0.1f;
+  // 0 leaves such an item standing for the whole tick; otherwise it goes as far as its draws went on average, in the
+  // shape the tick has it in.
+  float snapMove = 1.f;
+  // A draw of an item that found no partner, and lies vertex for vertex on one that did, takes that one's. A
+  // character that begins to fade is drawn twice, first for the depth and then for the colour, where the tick
+  // before drew him once: the half of his draws left over stood where the tick has them beside the half that was
+  // blended, two see-through Vyses side by side (zone 2, tick 31384). One draw beside each at most, and never light
+  // laid on light (additive): a sheet more of that is a sheet more of brightness, not the same thing drawn again.
+  // 0 leaves them.
+  float itemTwins = 1.f;
+  // 1 draws an item that is new this tick from the half-way camera, as if it had stood still in the world
+  // (carry_new_items); 0 draws it where the tick has it, as any draw without a partner.
+  float newCamera = 1.f;
+  // 1 takes the draws of a posed item that found no partner half way with the rest of it (go_along); 0 leaves them
+  // where the tick has them, but for those whose pose is the tick's own shape.
+  float poseFill = 1.f;
+  // An item is not new when it draws what one that is gone drew, where that was: so many times the larger of the two
+  // aside with the camera's move taken out, and neither over twice the other's size (carry_new_items). 0 counts such a
+  // draw wherever it was.
+  float newPlace = 1.f;
+  // A new item is left where the tick has it when what it comes at flies along with the camera: moved, as the camera
+  // sees it, by less than this much of what it moved in the world (carry_new_items). 0 has it stand in the world there
+  // too.
+  float newAboard = 0.5f;
+  // An item whose draws line up one for one with those it had, every one the same shape and none smaller, may have
+  // grown up to this many times in the tick (item_grew); 0 turns away a draw that more than doubled, like any other.
+  float itemGrow = 4.f;
+  // 0 leaves out the poses the caller drew (aurora_replay_pose): those items blend like any other.
+  float poses = 1.f;
 };
 
 bool sEnabled = false;
@@ -345,8 +458,10 @@ bool sRecording = false;
 bool sReplaying = false;
 bool sFailed = false;
 bool sReady = false; // a closed tick waits to be replayed
+bool sResting = false; // aurora_replay_rest_tick: a closed tick can be drawn under later frames
 bool sSkip = false;  // the kept tick drew outside the stream (aurora_replay_skip_tick)
 bool sCut = false;
+bool sNewShot = false; // the last closed tick was a cut by itself, not held for what followed one (put_elsewhere)
 // What the replay has changed of the state a uniform is built from (and kept, for
 // after_uniform to put back), by part.
 enum : u32 {
@@ -397,6 +512,7 @@ std::vector<float> sPrevPositions;
 // decode's draw. A run of draws in one state has one uniform, the first draw's; a replay builds more, as a draw with a
 // blended array has a pipeline of its own (resolve_gx_draw), and those take the run's record (standing_record).
 std::vector<u32> sBuilds;
+std::vector<u32> sBuildRecords; // the record (index in sCurrent) of each of sBuilds
 size_t sBuildCursor = 0; // replay: the first of sBuilds not before the decode's draw
 u32 sPrimIndex = 0;      // the draws decoded so far, this one included
 s32 sStanding = -1;      // replay: the record the last uniform was blended by
@@ -406,6 +522,7 @@ u32 sUvUnpaired = 0;  // draws of the tick being kept with coordinates but index
 std::vector<u8> sRaw;     // the vertices of this tick's position draws, as the stream held them
 std::vector<u8> sPrevRaw; // ... and the previous tick's
 std::vector<u8> sVertexScratch;
+std::vector<float> sCarriedScratch; // a posed body's draw: its previous positions, carried (BodyPose)
 // The texture coordinate arrays (indexed) the tick's first decode read, by address: their
 // bytes, and the previous tick's.
 struct ArrayCopy {
@@ -524,13 +641,129 @@ std::vector<std::array<float, 2>> sScreenMoves;
 std::vector<std::array<float, 2>> sPrevScreenMoves;
 s32 sView = -1;                 // the view the decode is under (index in sViews), -1 none
 u64 sTask = 0;                  // the task whose draws the decode is in, 0 none
+u32 sItem = 0;                  // the item whose draws the decode is in, 0 none (aurora_replay_item)
+u64 sPart = 0;                  // ... the part of it, 0 none (aurora_replay_part)
+u32 sPartOrder = 0;             // ... and that part's place in the item
+// How the draws being decoded were turned toward the camera (aurora_replay_facing), and the point
+// they turn about in their view's space.
+struct Facing {
+  u8 how = AURORA_REPLAY_FACING_NONE;
+  std::array<float, 3> pivot{};
+  bool operator==(const Facing&) const = default;
+};
+Facing sFacing;
+std::vector<std::optional<Affine>> sItemMatrices;     // each item's matrix, by its number (none given: none)
+std::vector<std::optional<Affine>> sPrevItemMatrices; // ... and in the previous kept tick
+std::vector<u32> sItemPairs;    // aurora_replay_item_pairs for the tick being kept (or last closed)
+std::vector<u32> sItemGrows;    // ... and what a new one grows from (AURORA_REPLAY_ITEM_GROWS), 0 none; empty when none does
+std::optional<u32> sItemTick;     // ... and the caller's number for that tick, when it was called for it
+std::optional<u32> sPrevItemTick; // ... and for the tick kept before
+bool sItemsOn = false;            // this match pairs by items: both ticks have them, one after the other
 u64 sName = 0;                  // the name of what the decode is drawing (aurora_replay_name), 0 none
 u32 sNamePart = 0;              // the next of its draws
+bool sNameSlides = false;       // ... and its pieces are a row that new ones join (AURORA_REPLAY_PART_SLIDES)
 bool sNameAnyDepth = false;     // the name holds for draws that write depth too (AURORA_REPLAY_PART_ANY_DEPTH)
 absl::flat_hash_map<u64, u32> sTaskDraws; // draws each task made in the tick kept (or last closed)
+absl::flat_hash_map<u64, u32> sTaskUnmarked; // ... and those that face the camera unmarked (facecheck=1)
 absl::flat_hash_set<u64> sHidden;         // tasks whose draws this tick's replays leave out
+absl::flat_hash_set<u64> sStill;          // tasks whose draws this tick's replays do not blend
 absl::flat_hash_map<u64, Affine> sMoves;  // tasks whose draws this tick's replays move (world space)
+absl::flat_hash_map<u64, AuroraReplayRecolor> sRecolors; // ... and whose vertex colours they change
+std::optional<AuroraReplayRelight> sRelight;             // aurora_replay_relight
+// Tasks whose draws are one body's, drawn where the caller says (aurora_replay_pose_task):
+// where the body stood in the two ticks and where it is to be shown (model to world). Its
+// draws blend with the body's own move taken out: `carry` takes the previous tick's draws to
+// where the body stands in this one, so what is left between the two is what the body does in
+// its own space (a propeller, a flapping sail), and `move` then takes the draw, blended or as
+// the tick has it, to where the body is shown. (Blended with the move in and then taken back by
+// a blend of the body's own two places, a draw that turned rigidMin or more went along its arc
+// and came back along the chord: the ship drifted within each tick of a climb and stepped back
+// 7 pixels at the next, session 35, ticks 10850 and 10851, and turning blades left their hubs.)
+struct BodyFit { // a draw's turn with the body's move taken out (DrawRecord's fields)
+  bool rigid = false;
+  float axis[3] = {};
+  float angle = 0.f;
+  float pivot[3] = {};
+  float slide = 0.f;
+};
+struct BodyPose {
+  std::optional<Affine> previous;
+  Affine current;
+  Affine shown;
+  float motion = -1.f;  // how far its draws' own motion goes, below 0 as far as the picture's
+  Affine carry;         // as seen from the anchor, like the draws
+  Affine move;          // ... and so is this
+  bool placed = false;  // the move could be worked out
+  bool carried = false; // and the carry: the body's draws can blend
+  absl::flat_hash_map<u32, BodyFit> fits; // by draw, worked out when first needed
+};
+absl::flat_hash_map<u64, BodyPose> sPoses;
+// The pose the current task's draws are placed by, or null.
+BodyPose* task_pose(u64 task) noexcept {
+  if (task == 0 || sPoses.empty()) {
+    return nullptr;
+  }
+  const auto found = sPoses.find(task);
+  return found != sPoses.end() && found->second.placed ? &found->second : nullptr;
+}
+// Whether the draw about to be made is shown as the tick has it (aurora_replay_still_task).
+bool still() noexcept { return !sStill.empty() && sStill.contains(sTask); }
+// How far a draw's motion goes in the picture being made: a posed body's its own way.
+float motion_of(const BodyPose* body) noexcept { return body != nullptr && body->motion >= 0.f ? body->motion : sMotion; }
 bool sCameraSet = false;                  // aurora_replay_set_camera
+
+// Poses (aurora_replay_pose): items the caller drew twice, first posed half way between the last
+// tick and this one. The draws of that pose are never made: the first decode keeps where each
+// put its vertices or which matrices it would have used, and a replay takes the same draw of the
+// item through it.
+struct PoseDraw {
+  u32 fmt = 0;
+  u32 prim = 0;
+  u32 vtxCount = 0;
+  u32 vtxSize = 0;
+  u32 pose = 0;           // whose it is (index in sItemPoses)
+  bool placed = false;    // its positions are in view space (drawn with the identity): sPosePositions has them
+  u32 first = 0;          // ... from here, 3 floats a vertex
+  u32 matrices = 0;       // otherwise the matrices it would have used (index in sPoseMatrices)
+  bool onward = false; // the pictures go straight on from it, without the last tick's vertices (goes_onward)
+};
+struct PoseMatrices {
+  std::array<Affine, MaxPnMtx> pos;
+  std::array<Affine, MaxPnMtx> nrm;
+};
+// One pose: an item, drawn half way in its own space but where the item stands in this tick.
+struct ItemPose {
+  u32 item = 0;
+  u32 with = 0; // the item that carries it (aurora_replay_pose_with), 0 none
+  s32 view = -1;
+  bool valid = false; // the item was in the previous tick, and where it stood in both is known
+  // From where the item stands in this tick to where it is half way: in the view's space, and
+  // as seen from the anchor in world space (none when that is not known).
+  Affine viewed;
+  std::optional<Affine> world;
+};
+// A draw of an item by its place in it: the part, that part's place, and which of its draws.
+struct PlaceInItem {
+  u32 item;
+  u32 order;
+  u64 part;
+  bool operator==(const PlaceInItem& rhs) const = default;
+  template <typename H>
+  friend H AbslHashValue(H h, const PlaceInItem& p) {
+    return H::combine(std::move(h), p.item, p.order, p.part);
+  }
+};
+bool sPosing = false;                   // the decode is in a pose's draws
+std::unique_ptr<GXState> sPoseKept;     // the state before a list the pose calls (aurora_replay_pose_list)
+std::vector<ItemPose> sItemPoses;
+std::vector<PoseDraw> sPoseDraws;
+std::vector<float> sPosePositions;
+std::vector<PoseMatrices> sPoseMatrices;
+absl::flat_hash_map<PlaceInItem, std::vector<u32>> sPosesByPlace; // a pose's draws
+absl::flat_hash_map<PlaceInItem, u32> sPosesTaken;                // how many of them the tick's own draws have had
+absl::flat_hash_set<u32> sPosedItems;
+absl::flat_hash_map<u32, u32> sCarriedBy; // by item, the one that carries it, neither of them posed
+s32 sDrawPose = -1;                     // the pose of the draw being recorded
 Affine sCamera;
 float sZoom = 1.f;      // aurora_replay_set_lens: the projection's scale for draws under the last view
 float sReach = 0.f;     // aurora_replay_set_lens: how far the far plane and perspective fog move out
@@ -548,7 +781,8 @@ struct Placement {
 std::vector<Placement> sPlacements;
 bool sPlacing = false;     // the picture places some draws (a camera, a move, a hidden task, a lens)
 bool sLens = false;        // the picture changes the projection of draws under the last view
-bool sCameraBlend = false; // the picture blends the camera on its own (camera=1)
+bool sInWorld = false;     // the two ticks' draws and records are known in the world (camera=1)
+bool sCameraBlend = false; // ... and the picture is between them, its camera blended on its own
 // camera=1: each position draw's positions in world space, in step with sPositions (copies
 // for draws under no view), and the previous tick's; each record's matrices in world space.
 std::vector<float> sWorldPositions;
@@ -572,6 +806,21 @@ std::vector<WorldMatrices> sPrevWorldRecords; // by the previous tick's
 bool sWrittenView = false;               // the last view command written in the kept tick ...
 std::array<float, 12> sWrittenViewMatrix{}; // ... and its matrix
 u64 sWrittenTask = 0;                    // the last task command written in the kept tick
+u32 sWrittenItem = 0;                    // ... and the last item command
+u64 sWrittenPart = 0;                    // ... and the last part command
+u32 sWrittenPartOrder = 0;
+Facing sWrittenFacing;                   // ... and the last facing command
+// The parts named and the facings given inside each display list recorded in the kept tick, by
+// the list's buffer.
+struct ListPart {
+  u32 at; // bytes of the list before it
+  u32 order;
+  u64 part;
+  bool turns = false; // a facing, not a part
+  Facing facing{};
+};
+absl::flat_hash_map<const void*, std::vector<ListPart>> sListParts;
+const void* sRecordedList = nullptr;     // the list being recorded
 u64 sWrittenName = 0;                    // ... and the last name command
 u32 sTickDrawsInTask = 0;    // draws of the tick being kept made inside a task
 u32 sTickDrawsUnderView = 0; // ... and under a view
@@ -1438,14 +1687,15 @@ float draw_distance2(const DrawRecord& a, const DrawRecord& b) noexcept {
 // Whether a matched pair of draws is the same thing having moved, not a jump: its centre
 // moved less than jumprel of its distance from the origin (the camera, for the view-space
 // positions the CPU transform makes) plus jumpabs, and its size changed by less than half.
-bool draw_close_enough(const DrawRecord& prev, const DrawRecord& cur) noexcept {
+// `grown`: its item grew whole (item_grew), so its size says nothing against the pair.
+bool draw_close_enough(const DrawRecord& prev, const DrawRecord& cur, bool grown = false) noexcept {
   const auto length = [](const float* c) { return std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]); };
   const float jump = std::sqrt(draw_distance2(prev, cur));
   if (jump > sTunables.jumpAbs + sTunables.jumpRel * std::max(length(prev.centroid), length(cur.centroid))) {
     return false;
   }
   const float big = std::max(prev.radius, cur.radius);
-  return big < 1e-6f || std::min(prev.radius, cur.radius) >= 0.5f * big;
+  return grown || big < 1e-6f || std::min(prev.radius, cur.radius) >= 0.5f * big;
 }
 
 // A vertex colour in the stream (GXCompType of a colour attribute) as four channels and
@@ -1647,20 +1897,13 @@ bool surely_small_turn(const double m[3][3], double angle) noexcept {
 // when what it leaves unexplained is small against the draw's spread and the turn is big
 // enough to matter. The turn and the move together are a screw: a rotation about an axis
 // through `pivot`, and a slide along it, which a picture blends by angle.
-void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
+// `pa` and `pb` are the draw's positions in the previous tick and in this one.
+template <typename Fit>
+void fit_rigid(Fit& cur, const float* pa, const float* pb, u32 n) noexcept {
   cur.rigid = false;
-  if (sTunables.byName != 0.f && cur.name != 0 && (cur.part >> PartShift) != 0) {
-    // A strip of a thing drawn in several (a blade's trail) goes straight: when the three at the tip turned
-    // 117 degrees along an arc and the rest went straight, the trail tore between them (the sirens route, tick
-    // 17889). settle_seams does not see it: these are drawn through a matrix.
-    return;
-  }
-  const u32 n = cur.key.vtxCount;
   if (sTunables.rigid <= 0.f || n < 3) {
     return;
   }
-  const float* pa = &sPrevPositions[prev.first];
-  const float* pb = &sPositions[cur.first];
   // Positions the same as its match's, bit for bit, fit the identity exactly (the cross
   // covariance is then symmetric, so the quaternion matrix's first row and column are zero and
   // Jacobi never turns them): angle 0, which rigidMin turns down. Most draws of a still scene
@@ -1782,6 +2025,235 @@ void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
   cur.angle = static_cast<float>(angle);
   cur.slide = slide;
   cur.rigid = true;
+}
+
+void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
+  if (sTunables.byName != 0.f && cur.name != 0 && (cur.namePart >> PartShift) != 0) {
+    // A strip of a thing drawn in several (a blade's trail) goes straight: when the three at the tip turned
+    // 117 degrees along an arc and the rest went straight, the trail tore between them (the sirens route, tick
+    // 17889). settle_seams does not see it: these are drawn through a matrix.
+    cur.rigid = false;
+    return;
+  }
+  fit_rigid(cur, sPrevPositions.data() + prev.first, sPositions.data() + cur.first, cur.key.vtxCount);
+}
+
+// The least distance from the eye to the triangle abc.
+float eye_to_triangle(const float* a, const float* b, const float* c) noexcept {
+  const auto dot = [](const float* x, const float* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
+  const float* const at[3] = {a, b, c};
+  float edges[3][3];
+  for (int e = 0; e < 3; ++e) {
+    for (int k = 0; k < 3; ++k) {
+      edges[e][k] = at[(e + 1) % 3][k] - at[e][k];
+    }
+  }
+  const float n[3] = {edges[0][1] * edges[1][2] - edges[0][2] * edges[1][1],
+                      edges[0][2] * edges[1][0] - edges[0][0] * edges[1][2],
+                      edges[0][0] * edges[1][1] - edges[0][1] * edges[1][0]};
+  const float n2 = dot(n, n);
+  bool inside = n2 > 0.f;
+  float least = INFINITY;
+  for (int e = 0; e < 3; ++e) {
+    const float* p = at[e];
+    const float* d = edges[e];
+    // The eye's side of this edge, in the triangle's plane: d x (-p) along n.
+    const float side = (d[2] * p[1] - d[1] * p[2]) * n[0] + (d[0] * p[2] - d[2] * p[0]) * n[1] +
+                       (d[1] * p[0] - d[0] * p[1]) * n[2];
+    inside = inside && side >= 0.f;
+    const float d2 = dot(d, d);
+    const float s = d2 > 0.f ? std::clamp(-dot(p, d) / d2, 0.f, 1.f) : 0.f;
+    const float q[3] = {p[0] + s * d[0], p[1] + s * d[1], p[2] + s * d[2]};
+    least = std::min(least, std::sqrt(dot(q, q)));
+  }
+  return inside ? std::min(least, std::abs(dot(n, a)) / std::sqrt(n2)) : least;
+}
+
+// Calls fn with the three vertices of each triangle of a draw, until it returns true; whether it did.
+template <typename Fn>
+bool any_triangle(u32 prim, u32 n, Fn&& fn) noexcept {
+  switch (prim) {
+  case GX_TRIANGLES:
+    for (u32 v = 0; v + 2 < n; v += 3) {
+      if (fn(v, v + 1, v + 2)) {
+        return true;
+      }
+    }
+    return false;
+  case GX_TRIANGLESTRIP:
+    for (u32 v = 0; v + 2 < n; ++v) {
+      if (fn(v, v + 1, v + 2)) {
+        return true;
+      }
+    }
+    return false;
+  case GX_TRIANGLEFAN:
+    for (u32 v = 1; v + 1 < n; ++v) {
+      if (fn(0, v, v + 1)) {
+        return true;
+      }
+    }
+    return false;
+  case GX_QUADS:
+    for (u32 v = 0; v + 3 < n; v += 4) {
+      if (fn(v, v + 1, v + 2) || fn(v, v + 2, v + 3)) {
+        return true;
+      }
+    }
+    return false;
+  default:
+    return false;
+  }
+}
+
+// How often a draw covers each of a grid of points of the picture, with its vertices at `at`.
+constexpr u32 LensColumns = 16;
+constexpr u32 LensRows = 12;
+// A triangle as the eye sees it: the planes through the eye and each edge, and the volume they span with it.
+struct LensTriangle {
+  float side[3][3];
+  float volume;
+  LensTriangle(const float* p0, const float* p1, const float* p2) noexcept {
+    const float* const p[3] = {p0, p1, p2};
+    for (int e = 0; e < 3; ++e) {
+      const float* a = p[e];
+      const float* b = p[(e + 1) % 3];
+      side[e][0] = a[1] * b[2] - a[2] * b[1];
+      side[e][1] = a[2] * b[0] - a[0] * b[2];
+      side[e][2] = a[0] * b[1] - a[1] * b[0];
+    }
+    volume = side[0][0] * p2[0] + side[0][1] * p2[1] + side[0][2] * p2[2];
+  }
+  // Calls fn(point, how far) for each of the grid's points whose ray meets it past the draw's near plane: the ray is on the
+  // same side of all three planes, and meets the triangle's own at volume / (what the three sides give it, added up).
+  template <typename Fn>
+  void meets(const DrawRecord& d, Fn&& fn) const noexcept {
+    for (u32 y = 0; y < LensRows; ++y) {
+      for (u32 x = 0; x < LensColumns; ++x) {
+        const float ray[2] = {((static_cast<float>(x) + 0.5f) / LensColumns * 2.f - 1.f) * d.slope[0],
+                              ((static_cast<float>(y) + 0.5f) / LensRows * 2.f - 1.f) * d.slope[1]};
+        float along = 0.f;
+        bool left = true;
+        bool right = true;
+        for (const auto& s : side) {
+          const float v = s[0] * ray[0] + s[1] * ray[1] - s[2];
+          along += v;
+          left = left && v >= 0.f;
+          right = right && v <= 0.f;
+        }
+        if ((left || right) && along != 0.f && volume / along >= d.nearPlane) {
+          fn(size_t{y} * LensColumns + x, volume / along);
+        }
+      }
+    }
+  }
+};
+using LensCover = std::array<u8, LensColumns * LensRows>;
+LensCover lens_cover(const DrawRecord& d, const float* at) noexcept {
+  LensCover cover{};
+  any_triangle(d.key.prim, d.key.vtxCount, [&](u32 i, u32 j, u32 k) {
+    LensTriangle{at + i * 3, at + j * 3, at + k * 3}.meets(d, [&cover](size_t point, float) {
+      cover[point] += cover[point] != 255;
+    });
+    return false;
+  });
+  return cover;
+}
+
+// Where a sheet of light that goes past the lens between the ticks is held, or LensClear. It goes past when the near
+// plane reaches it in one of them and not in the other. What it covers then has nothing to do with what it covered,
+// and a picture half way shows a third thing that neither tick has: a bolt of Pirates' Wrath that covered nothing
+// before and a thirtieth of the picture after was a yellow wall over a third of it between (moves 0,1,4,5, tick
+// 33237), and the shaft of light round Rain of Swords, whose wall the camera goes through, was cut across by a slanted
+// edge (30838). Where that is so over a fifth of the picture, it is drawn where the tick has it that it covers least
+// in: held where it covers more, a wall of light fading out was brighter than in either (moves 0,1,2,3, tick 2729).
+// Only for light added onto the picture: a solid thing's pieces hold together, and one held would part from them.
+LensHold lens_hold(const DrawRecord& cur, const DrawRecord& prev) noexcept {
+  if (sTunables.lens == 0.f || !cur.additive || !prev.additive || !cur.identity || !prev.identity || cur.view < 0 ||
+      cur.posCount != 3 || prev.posCount != 3 || cur.nearPlane <= 0.f || cur.posHash == prev.posHash) {
+    return LensClear;
+  }
+  const u32 n = cur.key.vtxCount;
+  const auto reached = [&cur, n](const DrawRecord& d, const float* at) {
+    const auto& c = d.centroid;
+    if (std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) > d.radius + cur.nearPlane) {
+      return false; // no part of it is that near
+    }
+    return any_triangle(cur.key.prim, n, [&](u32 i, u32 j, u32 k) {
+      return eye_to_triangle(at + i * 3, at + j * 3, at + k * 3) < cur.nearPlane;
+    });
+  };
+  const float* now = &sPositions[cur.first];
+  const float* then = &sPrevPositions[prev.first];
+  if (reached(cur, now) == reached(prev, then)) {
+    return LensClear;
+  }
+  std::vector<float> half(size_t(3) * n);
+  for (size_t k = 0; k < half.size(); ++k) {
+    half[k] = 0.5f * (now[k] + then[k]);
+  }
+  const auto after = lens_cover(cur, now);
+  const auto before = lens_cover(cur, then);
+  const auto between = lens_cover(cur, half.data());
+  u32 strange = 0;
+  u32 covers = 0;
+  u32 covered = 0;
+  for (size_t k = 0; k < after.size(); ++k) {
+    strange += between[k] != after[k];
+    covers += after[k];
+    covered += before[k];
+  }
+  if (strange * 5 < after.size()) {
+    return LensClear;
+  }
+  return covered < covers ? LensThen : LensNow;
+}
+
+// The same for a see-through sheet that faces the camera, a puff of cloud: behind the lens in one tick and before it in
+// the other. Half way it is right before the eye, which sees a speck of it over the whole picture: a puff 350 units wide
+// that went from 0.5 units behind the eye to 8.3 before it was a grey mist over the picture, in neither tick (the opening,
+// tick 6834). It is drawn where the tick has it. `how` is lensPuff: 2 asks that half way it covers a fifth of the picture
+// more than in either tick.
+LensHold puff_hold(const DrawRecord& cur, const DrawRecord& prev, float how) noexcept {
+  if (how == 0.f || !cur.sheer || !prev.sheer || !cur.identity || !prev.identity || cur.view < 0 || cur.posCount != 3 ||
+      prev.posCount != 3 || cur.nearPlane <= 0.f || cur.posHash == prev.posHash) {
+    return LensClear;
+  }
+  const u32 n = cur.key.vtxCount;
+  const float* now = &sPositions[cur.first];
+  const float* then = &sPrevPositions[prev.first];
+  struct Depths {
+    float nearest; // how far before the eye
+    bool faces;
+  };
+  const auto depths = [n](const DrawRecord& d, const float* at) {
+    float lo = -at[2];
+    float hi = lo;
+    for (u32 v = 1; v < n; ++v) {
+      lo = std::min(lo, -at[v * 3 + 2]);
+      hi = std::max(hi, -at[v * 3 + 2]);
+    }
+    return Depths{lo, hi - lo <= 0.1f * d.radius};
+  };
+  const Depths after = depths(cur, now);
+  const Depths before = depths(prev, then);
+  if (!after.faces || !before.faces || (after.nearest > cur.nearPlane) == (before.nearest > cur.nearPlane)) {
+    return LensClear;
+  }
+  if (how >= 2.f) {
+    std::vector<float> half(size_t(3) * n);
+    for (size_t k = 0; k < half.size(); ++k) {
+      half[k] = 0.5f * (now[k] + then[k]);
+    }
+    const auto share = [&cur](const float* at) {
+      const auto cover = lens_cover(cur, at);
+      return cover.size() - static_cast<size_t>(std::count(cover.begin(), cover.end(), u8{0}));
+    };
+    if ((share(half.data()) - std::min(share(half.data()), std::max(share(now), share(then)))) * 5 < LensCover{}.size()) {
+      return LensClear;
+    }
+  }
+  return LensNow;
 }
 
 // A draw that stood still in the world while the camera moved turns, in view space, by the
@@ -2085,6 +2557,194 @@ struct Offers {
   }
 };
 
+bool sCameraApart = false;                // aurora_replay_camera_apart
+
+// The previous tick's item that is this tick's `item`, 0 none.
+u32 previous_item(u32 item) noexcept {
+  return item != 0 && item <= sItemPairs.size() ? sItemPairs[item - 1] : 0;
+}
+
+// Whether the items the caller named let two draws pair: both in no item, or the previous one
+// in the item that this one's was, and in the same part of it. Screen-space draws (no view) have rules of their own, by
+// glyph and place (match_draws), which items do not add to.
+//
+// While the camera is kept apart, neither may two draws of different tasks. Its step can turn
+// the view right round, and a character just come into view then has no draws in the previous
+// tick: its strips took what was left of another's of the same shapes (skies-eternal session
+// 35's live battle, slow time, tick 17461, the view turned 136 degrees: an enemy's body hung in
+// pieces about Enrique's and flew to its place over the ticks that followed).
+bool items_agree(const DrawRecord& prev, const DrawRecord& cur) noexcept {
+  if (sCameraApart && prev.view >= 0 && cur.view >= 0 && prev.task != cur.task) {
+    return false;
+  }
+  if (!sItemsOn || (prev.view < 0 && cur.view < 0)) {
+    return true;
+  }
+  return cur.item == 0 ? prev.item == 0
+                       : prev.item != 0 && prev.item == previous_item(cur.item) && prev.part == cur.part;
+}
+
+// The same for records. Many draws share a record (every strip the CPU put in view space with
+// one material): one shared across items belongs to none, and pairs as if there were no items.
+bool items_agree(const Record& prev, const Record& cur) noexcept {
+  if (!sItemsOn || prev.item == SharedItem || cur.item == SharedItem || (prev.view < 0 && cur.view < 0)) {
+    return true;
+  }
+  return cur.item == 0 ? prev.item == 0 : prev.item != 0 && prev.item == previous_item(cur.item);
+}
+
+// Whether a record is one item's of the scene, which pairs it by what it is.
+bool items_own(const Record& r) noexcept { return sItemsOn && r.item != 0 && r.item != SharedItem; }
+
+// How an item moved in the view since the previous tick: its matrix after the inverse of its
+// previous one. None when either was not given.
+std::optional<Affine> item_move(u32 item, u32 was) noexcept {
+  Affine back;
+  if (item >= sItemMatrices.size() || was >= sPrevItemMatrices.size() || !sItemMatrices[item] ||
+      !sPrevItemMatrices[was] || !invert(*sPrevItemMatrices[was], back)) {
+    return std::nullopt;
+  }
+  return compose(*sItemMatrices[item], back);
+}
+
+// Pairs the draws of one part of an item (indices into sDraws) with those of the same part of
+// the item it was (into sPrevDraws), both in the order made, and appends the pairs to out. A
+// part is drawn whole or not at all, so its draws are the same ones in the same order: draw for
+// draw. Not by where they are: a ship's propeller has four blades alike in everything else, and
+// turns more than half way to the next in a tick, so each blade's nearest is the one behind it
+// (skies-eternal session 35, ticks 10401 and 10404, where that turned it backwards).
+//
+// Only when the counts or the shapes differ (one model at several places of the item, some of
+// them out of sight, or an item whose caller names no parts) does place decide: with the item's
+// own move taken out (`move`), a draw is where it was, but for what the model's animation moved.
+// The two lists are aligned so that the draws move least, where leaving one out on each side
+// costs about the draws' spacing, and draws whose keys differ (scrolling texture coordinates,
+// another texture) half that.
+void align_part(std::span<const u32> cur, std::span<const u32> prev, const std::optional<Affine>& move,
+                std::vector<std::pair<u32, u32>>& out) noexcept {
+  const size_t n = cur.size();
+  const size_t m = prev.size();
+  constexpr float Never = std::numeric_limits<float>::infinity();
+  std::vector<std::array<float, 3>> was(m);
+  for (size_t b = 0; b < m; ++b) {
+    const auto& p = sPrevDraws[prev[b]];
+    if (move && p.identity && p.posCount == 3) {
+      transform_point(*move, p.centroid, was[b].data());
+    } else {
+      was[b] = {p.centroid[0], p.centroid[1], p.centroid[2]};
+    }
+  }
+  const auto apart = [](const float* a, const float* b) {
+    const float d[3] = {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+    return std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+  };
+  const auto far = [&](size_t a, size_t b) { return apart(sDraws[cur[a]].centroid, was[b].data()); };
+  const auto alike = [&](size_t a, size_t b) {
+    return shape(sDraws[cur[a]].key) == shape(sPrevDraws[prev[b]].key);
+  };
+  const auto same = [&](size_t a, size_t b) {
+    const auto& c = sDraws[cur[a]];
+    const auto& p = sPrevDraws[prev[b]];
+    return c.key == p.key && c.texHash == p.texHash;
+  };
+  if (n == m) {
+    bool each = true;
+    for (size_t k = 0; k < n && each; ++k) {
+      each = alike(k, k);
+    }
+    if (each) {
+      for (size_t k = 0; k < n; ++k) {
+        out.emplace_back(cur[k], prev[k]);
+      }
+      return;
+    }
+  }
+  // A part of more draws than this (none seen) is left to the passes that pair draws by what
+  // they look like, within the item.
+  constexpr size_t Most = 1024;
+  if (n == 0 || m == 0 || n > Most || m > Most) {
+    return;
+  }
+  float gap = 1e-3f;
+  if (m > 1) {
+    std::vector<float> spacing(m - 1);
+    for (size_t b = 0; b + 1 < m; ++b) {
+      spacing[b] = apart(was[b].data(), was[b + 1].data());
+    }
+    std::nth_element(spacing.begin(), spacing.begin() + spacing.size() / 2, spacing.end());
+    gap = std::max(gap, spacing[spacing.size() / 2]);
+  }
+  std::vector<float> best((n + 1) * (m + 1)); // the least cost of cur[a..] with prev[b..]
+  std::vector<u8> step(best.size());          // 0 pairs them, 1 leaves out cur[a], 2 prev[b]
+  const auto at = [m](size_t a, size_t b) { return a * (m + 1) + b; };
+  for (size_t a = n + 1; a-- > 0;) {
+    for (size_t b = m + 1; b-- > 0;) {
+      if (a == n || b == m) {
+        best[at(a, b)] = gap * static_cast<float>((n - a) + (m - b));
+        continue;
+      }
+      const float pair = alike(a, b) ? best[at(a + 1, b + 1)] + far(a, b) + (same(a, b) ? 0.f : 0.5f * gap) : Never;
+      const float skipCur = best[at(a + 1, b)] + gap;
+      const float skipPrev = best[at(a, b + 1)] + gap;
+      const bool cheaper = skipCur <= skipPrev;
+      const float skip = cheaper ? skipCur : skipPrev;
+      best[at(a, b)] = std::min(pair, skip);
+      step[at(a, b)] = pair <= skip ? 0 : cheaper ? 1 : 2;
+    }
+  }
+  for (size_t a = 0, b = 0; a < n && b < m;) {
+    switch (step[at(a, b)]) {
+    case 0:
+      out.emplace_back(cur[a++], prev[b++]);
+      break;
+    case 1:
+      ++a;
+      break;
+    default:
+      ++b;
+      break;
+    }
+  }
+}
+
+// Pairs the draws of an item with those of the item it was, part by part (aurora_replay_part).
+// An item leaves out the parts out of sight, so its draws can be as many in both ticks and not
+// the same ones: the light beams of a glowing shipwreck, alike in everything but place, come
+// into sight as the ship nears it (skies-eternal session 35, ticks 11962 to 11968), and counted
+// off through the whole item every beam after a new one took another's place.
+void align_item(std::span<const u32> cur, std::span<const u32> prev, const std::optional<Affine>& move,
+                std::vector<std::pair<u32, u32>>& out) {
+  struct Part {
+    std::vector<u32> cur;
+    std::vector<u32> prev;
+  };
+  // In the order the caller made them: draws of one order keep the order drawn.
+  std::vector<u32> now(cur.begin(), cur.end());
+  std::vector<u32> before(prev.begin(), prev.end());
+  std::stable_sort(now.begin(), now.end(), [](u32 a, u32 b) { return sDraws[a].order < sDraws[b].order; });
+  std::stable_sort(before.begin(), before.end(),
+                   [](u32 a, u32 b) { return sPrevDraws[a].order < sPrevDraws[b].order; });
+  absl::flat_hash_map<u64, u32> index;
+  std::vector<Part> parts;
+  for (const u32 i : now) {
+    const auto [it, added] = index.try_emplace(sDraws[i].part, static_cast<u32>(parts.size()));
+    if (added) {
+      parts.emplace_back();
+    }
+    parts[it->second].cur.push_back(i);
+  }
+  for (const u32 j : before) {
+    if (const auto it = index.find(sPrevDraws[j].part); it != index.end()) {
+      parts[it->second].prev.push_back(j);
+    }
+  }
+  for (const auto& part : parts) {
+    if (!part.prev.empty()) {
+      align_part(part.cur, part.prev, move, out);
+    }
+  }
+}
+
 // Pairs this tick's position draws with the previous tick's. The CPU draws a mesh's strips
 // in the same order every tick, and many strips look alike (same shape, same texture
 // coordinates: a wall's panels), sitting closer together than they move in a tick, so
@@ -2204,9 +2864,9 @@ absl::flat_hash_map<u64, std::vector<u32>> named_draws(const std::vector<DrawRec
     }
   }
   for (auto& [name, list] : named) {
-    std::sort(list.begin(), list.end(), [&](u32 a, u32 b) { return draws[a].part < draws[b].part; });
+    std::sort(list.begin(), list.end(), [&](u32 a, u32 b) { return draws[a].namePart < draws[b].namePart; });
     if (std::adjacent_find(list.begin(), list.end(),
-                           [&](u32 a, u32 b) { return draws[a].part == draws[b].part; }) != list.end()) {
+                           [&](u32 a, u32 b) { return draws[a].namePart == draws[b].namePart; }) != list.end()) {
       list.clear();
     }
   }
@@ -2259,6 +2919,605 @@ std::vector<Sheet> find_sheets(const std::vector<DrawRecord>& draws, const std::
   return found;
 }
 
+// The item that carries this one in its pose, 0 none.
+u32 item_carrier(u32 item) noexcept {
+  for (const auto& pose : sItemPoses) {
+    if (pose.item == item && pose.with != 0) {
+      return pose.with;
+    }
+  }
+  return 0;
+}
+
+// An item of which some draws went too far from their last places to be blended and others did not: the limit grows
+// with the distance from the camera, so it can fall in the middle of one body.
+struct SplitItem {
+  u32 item = 0;
+  size_t near = 0;                      // its pairs that are near enough
+  std::vector<std::pair<u32, u32>> far; // ... and those that only went too far: now, before
+  u32 with = 0;                         // the item that carries it, 0 none
+  float over = 0.f;                     // how many times over the limit the furthest of them went
+};
+
+// Each such item is blended whole or not at all: a bird enemy leaping out of the picture was drawn with 67 of its 169
+// strips half way and the rest where the tick has them, torn in two (skies-eternal, zone 2 of the late game, tick
+// 2738), and a hand whose 36 of 443 pieces swung furthest lost those (session 37, tick 31926). The caller says it is
+// the same thing, so a few that are near enough do: only one put somewhere else has next to none (itemWhole).
+//
+// What hangs on a hand goes further than the hand. Vyse swings two swords in Pirates' Wrath (the late game's moves with
+// 0,1,2,3, tick 35688): he was blended, 45 of his 419 draws over the limit, and so was one sword; of the other's 32
+// draws 30 went up to 1.44 times too far, and it waited at the tick's place while his hand was half way. The caller
+// says that it keeps its place on him, so it goes where he goes, within a bound (itemCarried); one that is put away
+// does not keep it. He has to be blended nearly whole: strips of his that turned round are held at the tick, and it may
+// hang on them.
+void settle_split_items(const std::vector<SplitItem>& items, std::vector<s32>& pair) {
+  if (items.empty()) {
+    return;
+  }
+  absl::flat_hash_map<u32, std::vector<u32>> draws;
+  for (const auto& split : items) {
+    draws[split.item];
+  }
+  for (u32 i = 0; i < sDraws.size(); ++i) {
+    if (const auto it = draws.find(sDraws[i].item); it != draws.end() && sDraws[i].view >= 0) {
+      it->second.push_back(i);
+    }
+  }
+  // Whether nearly all of an item's draws are blended, as far as is settled.
+  const auto whole = [&pair](u32 item) {
+    u32 count = 0;
+    u32 paired = 0;
+    for (u32 i = 0; i < sDraws.size(); ++i) {
+      if (sDraws[i].item == item && sDraws[i].view >= 0) {
+        ++count;
+        paired += pair[i] >= 0;
+      }
+    }
+    return paired != 0 && static_cast<float>(paired) >= (1.f - sTunables.itemWhole) * static_cast<float>(count);
+  };
+  const auto settle = [&](const SplitItem& split, bool together) {
+    const auto& own = draws.find(split.item)->second;
+    if (!together) {
+      if (split.near == 0) {
+        return; // none was paired, and what is left of it may still pair below
+      }
+      for (const u32 i : own) {
+        pair[i] = -1;
+      }
+      return;
+    }
+    absl::flat_hash_set<s32> wanted;
+    for (const auto& [i, j] : split.far) {
+      wanted.insert(static_cast<s32>(j));
+    }
+    for (const u32 i : own) {
+      if (wanted.contains(pair[i])) {
+        pair[i] = -1; // another of its draws took it meanwhile
+      }
+    }
+    for (const auto& [i, j] : split.far) {
+      pair[i] = static_cast<s32>(j);
+    }
+  };
+  // Those that go by what carries them wait until that is settled itself, whatever the order of the items.
+  std::vector<const SplitItem*> waiting;
+  for (const auto& split : items) {
+    if (static_cast<float>(split.near) >= sTunables.itemWhole * static_cast<float>(split.near + split.far.size())) {
+      settle(split, true);
+    } else if (split.with != 0 && split.over <= sTunables.itemCarried) {
+      waiting.push_back(&split);
+    } else {
+      settle(split, false);
+    }
+  }
+  while (!waiting.empty()) {
+    const auto ready = std::stable_partition(waiting.begin(), waiting.end(), [&](const SplitItem* split) {
+      return std::any_of(waiting.begin(), waiting.end(),
+                         [&](const SplitItem* other) { return other->item == split->with; });
+    });
+    if (ready == waiting.end()) {
+      for (const auto* split : waiting) {
+        settle(*split, false); // each carried by another of them
+      }
+      break;
+    }
+    for (auto it = ready; it != waiting.end(); ++it) {
+      settle(**it, whole((*it)->with));
+    }
+    waiting.erase(ready, waiting.end());
+  }
+}
+
+// Gives a draw a last tick in which it stood where it stands now: its own places, taken back by the camera's move. It
+// is drawn as the tick has it, from the half-way camera. The index of that draw among the last tick's.
+s32 stood_still(const DrawRecord& r, const Affine& back) {
+  DrawRecord p = r;
+  p.match = -1;
+  p.madeUp = true;
+  p.first = static_cast<u32>(sPrevPositions.size());
+  p.raw = static_cast<u32>(sPrevRaw.size());
+  p.inWorld = p.world = false;
+  p.posHash = 0;
+  transform_point(back, r.centroid, p.centroid);
+  sPrevPositions.resize(p.first + size_t(3) * r.key.vtxCount);
+  for (u32 v = 0; v < r.key.vtxCount; ++v) {
+    transform_point(back, &sPositions[r.first + v * 3], &sPrevPositions[p.first + v * 3]);
+  }
+  const size_t bytes = static_cast<size_t>(r.key.vtxCount) * r.key.vtxSize;
+  if (r.raw + bytes <= sRaw.size()) {
+    sPrevRaw.insert(sPrevRaw.end(), sRaw.begin() + r.raw, sRaw.begin() + static_cast<ptrdiff_t>(r.raw + bytes));
+  }
+  sPrevDraws.push_back(p);
+  return static_cast<s32>(sPrevDraws.size() - 1);
+}
+
+// The inverse of each view's camera move, where a draw can be given a last tick by it (stood_still).
+std::vector<std::optional<Affine>> camera_back(const std::vector<std::optional<Affine>>& moves) {
+  std::vector<std::optional<Affine>> back(moves.size());
+  for (size_t v = 0; v < moves.size() && !sCameraApart && sTunables.camera == 0.f; ++v) {
+    if (Affine inverse; moves[v] && invert(*moves[v], inverse)) {
+      back[v] = inverse;
+    }
+  }
+  return back;
+}
+
+// An item's paired draws that have no pose half way: how many, how many of them turned round, and by view how far they
+// went in the world between them (of those whose view's camera move is known).
+struct TurnedItem {
+  struct Went {
+    s32 view;
+    u32 draws;
+    std::array<float, 3> sum;
+  };
+  u32 count = 0;
+  u32 snaps = 0;
+  std::vector<Went> went;
+};
+using TurnedItems = absl::flat_hash_map<u32, TurnedItem>;
+
+// Whether enough of an item turned round for all of it to be held as the tick has it. The windows that find a turn
+// (snapturn) know nothing of bodies. As Drachma's guard began (the late game's moves with 0,1,2,3, tick 26416; no pose
+// half way, his motion being new) they held 72 of his 338 strips, his metal arm's among them, and the rest of the arm
+// was half way. Blended whole such an arm is squashed flat (Vyse in the crow's nest, 114 of 369, ja-battle tick 6957).
+// A few strips are no body that turns: 87 of a stage's 2,183 did (ja-battle).
+bool held_whole(const TurnedItems& turned, u32 item) noexcept {
+  const auto it = turned.find(item);
+  return it != turned.end() && it->second.snaps != 0 &&
+         static_cast<float>(it->second.snaps) >= sTunables.snapItem * static_cast<float>(it->second.count);
+}
+
+// The item whose turning round holds this one: itself, or the one that carries it, which it goes with (Vyse turns round
+// to strike, ja-battle tick 9317: by its own draws his sword went 11 units and he 1.3, and it left his hand). Null when
+// it is not held.
+const TurnedItem* held_as(const TurnedItems& turned, u32 item) noexcept {
+  if (const auto by = sCarriedBy.find(item); by != sCarriedBy.end() && held_whole(turned, by->second)) {
+    item = by->second;
+  } else if (!held_whole(turned, item)) {
+    return nullptr;
+  }
+  return &turned.at(item);
+}
+
+// The camera's move taken back, for a draw in `view` of what is held: from where it stood, were it in the tick's shape
+// all along. Aika's boomerang turns more than snapturn in a tick and flies 7 of its own 7 units in it (session 35 with
+// the autopilot, ticks 12441 to 12455): held where it was, it went by jerks.
+Affine back_with(const TurnedItem& item, s32 view, const Affine& back) noexcept {
+  const auto it = std::find_if(item.went.begin(), item.went.end(), [view](const auto& w) { return w.view == view; });
+  if (sTunables.snapMove == 0.f || it == item.went.end()) {
+    return back;
+  }
+  const float k = -1.f / static_cast<float>(it->draws);
+  const Affine step{Vec4<float>{1.f, 0.f, 0.f, k * it->sum[0]}, Vec4<float>{0.f, 1.f, 0.f, k * it->sum[1]},
+                    Vec4<float>{0.f, 0.f, 1.f, k * it->sum[2]}};
+  return compose(back, step);
+}
+
+// An item that is new this tick has nothing to be blended from and is drawn from the tick's camera, and what stood in
+// the world already from one half way. While the camera swings hard the two do not fit: thirteen pieces of Crystales
+// began as it turned 18 degrees round the Frost Worm (the late game's moves with 0,1,2,3, tick 19255), and a disc of
+// them on the floor lay over its head. So the item is given a last tick: its draws and matrix sets as they are, taken
+// back by the camera's move, and what follows blends it as a thing that stood still.
+//
+// Only what is surely new: not an item with a previous one, nor one of which a draw looks like a draw of an item that
+// is gone (a thing under another number). Nor what may belong to the lens and not to the world: a draw in no view,
+// one whose matrix is not known to be its own, or a flash (draws that face the camera and cover half the picture). An
+// item goes whole or not at all.
+//
+// Nor what comes at something that flies along with the camera: a cannon's flash on a ship under way, seen from beside
+// it, was left behind by half a tick's sailing and stood off the muzzle (the battle with Blackbeard, ticks 5468 and
+// 5711; the French one, tick 3735, where the camera follows more loosely and the ship goes 1.3 before it of its 3.3).
+void carry_new_items(std::vector<s32>& pair, const std::vector<std::optional<Affine>>& moves) {
+  if (sTunables.newCamera == 0.f || !sItemsOn) {
+    return;
+  }
+  const auto back = camera_back(moves);
+  const auto known = [&back](s32 view) {
+    return view >= 0 && static_cast<size_t>(view) < back.size() && back[view].has_value();
+  };
+  absl::flat_hash_map<u32, std::vector<u32>> items; // the new ones, and their draws
+  absl::flat_hash_set<u32> left;                    // those that stay as they are
+  absl::flat_hash_set<u32> goesOn;                  // the previous items that are there in this tick
+  for (u32 i = 0; i < sDraws.size(); ++i) {
+    const auto& r = sDraws[i];
+    if (r.item == 0) {
+      continue;
+    }
+    if (const u32 was = previous_item(r.item); was != 0) {
+      goesOn.insert(was);
+      continue;
+    }
+    items[r.item].push_back(i);
+    if (pair[i] >= 0 || r.pose >= 0 || !known(r.view) || (r.identity && r.posCount != 3)) {
+      left.insert(r.item);
+    }
+  }
+  if (items.empty()) {
+    return;
+  }
+  absl::flat_hash_map<std::pair<DrawKey, u64>, std::vector<u32>> gone;
+  for (u32 j = 0; j < sPrevDraws.size(); ++j) {
+    if (const auto& p = sPrevDraws[j]; p.view >= 0 && !p.madeUp && !goesOn.contains(p.item)) {
+      gone[{p.key, p.texHash}].push_back(j);
+    }
+  }
+  // Whether a draw is one that is gone, under another number. A spell that sends out ring after ring starts one as
+  // another ends (Panika, the monsters of zone 2, tick 31495): those are two.
+  const auto was_there = [&](const DrawRecord& r) {
+    const auto it = gone.find({r.key, r.texHash});
+    if (it == gone.end()) {
+      return false;
+    }
+    if (sTunables.newPlace == 0.f || !known(r.view)) {
+      return true;
+    }
+    float at[3];
+    transform_point(*back[r.view], r.centroid, at);
+    const auto apart = [](const float* a, const float* b) {
+      const float dx = a[0] - b[0];
+      const float dy = a[1] - b[1];
+      const float dz = a[2] - b[2];
+      return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    return std::any_of(it->second.begin(), it->second.end(), [&](u32 j) {
+      const auto& p = sPrevDraws[j];
+      const float most = std::max(r.radius, p.radius);
+      // In the world, or before the lens, where what is fixed to it hardly moves.
+      const bool near = apart(at, p.centroid) <= sTunables.newPlace * most ||
+                        apart(r.centroid, p.centroid) <= 0.1f * sTunables.newPlace * most;
+      return p.view != r.view || (near && most <= 2.f * std::min(r.radius, p.radius));
+    });
+  };
+  for (const auto& [item, own] : items) {
+    std::vector<char> flash;
+    for (const u32 i : own) {
+      const auto& r = sDraws[i];
+      if (was_there(r)) {
+        left.insert(item);
+        break;
+      }
+      if (!r.identity || r.nearPlane <= 0.f || left.contains(item)) {
+        continue;
+      }
+      const float* at = &sPositions[r.first];
+      float lo = at[2];
+      float hi = at[2];
+      for (u32 v = 1; v < r.key.vtxCount; ++v) {
+        lo = std::min(lo, at[v * 3 + 2]);
+        hi = std::max(hi, at[v * 3 + 2]);
+      }
+      if (hi - lo > 0.1f * r.radius) {
+        continue;
+      }
+      const auto cover = lens_cover(r, at);
+      flash.resize(cover.size(), 0);
+      for (size_t k = 0; k < cover.size(); ++k) {
+        flash[k] = flash[k] != 0 || cover[k] != 0;
+      }
+    }
+    if (std::count(flash.begin(), flash.end(), char{1}) * 2 > static_cast<ptrdiff_t>(flash.size())) {
+      left.insert(item);
+    }
+  }
+  // A matrix set of the item's own that is not the identity is taken back; positions under the identity go
+  // themselves. A partner that match() found for one is a set several things shared (items_agree has no other for a new
+  // item): it says nothing of this one, and is let go. It kept the disc of Panika where the tick has it (zone 2, tick
+  // 39163), and Vyse without the sword he came into view with (tick 49879).
+  const auto placed = [](const Record& r) {
+    return std::memcmp(&main_matrix(r), IdentityMatrix, sizeof(IdentityMatrix)) != 0;
+  };
+  for (const auto& r : sCurrent) {
+    if (items_own(r) && previous_item(r.item) == 0 && (r.pose >= 0 || (placed(r) && !known(r.view)))) {
+      left.insert(r.item);
+    }
+  }
+  // The solid draws around the middle of an item that were there, the closest-fitting and those up to four times its
+  // size: whether most of them stood nearly still before the camera while it, and they, moved through the world.
+  const auto aboard = [&](const std::vector<u32>& own) {
+    if (sTunables.newAboard == 0.f) {
+      return false;
+    }
+    float at[3]{};
+    for (const u32 i : own) {
+      for (int c = 0; c < 3; ++c) {
+        at[c] += sDraws[i].centroid[c] / static_cast<float>(own.size());
+      }
+    }
+    const auto apart = [](const float* a, const float* b) {
+      return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+    };
+    std::vector<u32> around;
+    float closest = std::numeric_limits<float>::max();
+    for (u32 i = 0; i < sDraws.size(); ++i) {
+      const auto& r = sDraws[i];
+      if (r.solid && r.identity && r.posCount == 3 && pair[i] >= 0 && r.view == sDraws[own.front()].view &&
+          !sPrevDraws[pair[i]].madeUp && sPrevDraws[pair[i]].view == r.view && apart(r.centroid, at) <= r.radius) {
+        around.push_back(i);
+        closest = std::min(closest, r.radius);
+      }
+    }
+    size_t counted = 0;
+    size_t along = 0;
+    for (const u32 i : around) {
+      const auto& r = sDraws[i];
+      if (r.radius > 4.f * closest) {
+        continue;
+      }
+      const auto& p = sPrevDraws[pair[i]];
+      float still[3];
+      transform_point(*back[r.view], r.centroid, still);
+      ++counted;
+      along += apart(r.centroid, p.centroid) < sTunables.newAboard * apart(still, p.centroid);
+    }
+    return along * 2 > counted;
+  };
+  for (const auto& [item, own] : items) {
+    if (!left.contains(item) && aboard(own)) {
+      left.insert(item);
+    }
+  }
+  std::vector<u32> carried;
+  for (const auto& [item, own] : items) {
+    if (left.contains(item)) {
+      continue;
+    }
+    carried.push_back(item);
+    for (const u32 i : own) {
+      const auto& r = sDraws[i];
+      if (r.identity) {
+        pair[i] = stood_still(r, *back[r.view]);
+      }
+    }
+  }
+  const size_t records = sCurrent.size();
+  for (size_t i = 0; i < records; ++i) {
+    auto& r = sCurrent[i];
+    if (!items_own(r) || previous_item(r.item) != 0 || left.contains(r.item)) {
+      continue;
+    }
+    r.match = -1;
+    if (!placed(r) || !known(r.view)) {
+      continue;
+    }
+    Record p = r;
+    for (u32 k = 0; k < MaxPnMtx; ++k) {
+      p.m.pos[k] = compose(*back[r.view], r.m.pos[k]);
+      p.m.nrm[k] = compose(*back[r.view], r.m.nrm[k], true);
+      if (i < sTurns.size()) {
+        sTurns[i][k] = prepare_turn(p.m.pos[k], r.m.pos[k]);
+        sTurns[i][MaxPnMtx + k] = prepare_turn(p.m.nrm[k], r.m.nrm[k]);
+      }
+    }
+    r.match = static_cast<s32>(sPrevious.size());
+    sPrevious.push_back(p);
+  }
+  if ((sTunables.debug != 0.f || sTunables.cutLog != 0.f) && !carried.empty()) {
+    std::sort(carried.begin(), carried.end());
+    std::string named;
+    for (const u32 item : carried) {
+      const auto& own = items[item];
+      const auto& at = sDraws[own.front()].centroid;
+      named += fmt::format("; item {} task {:x}, {} draws, the first at {:.1f},{:.1f},{:.1f}", item,
+                           sDraws[own.front()].task, own.size(), at[0], at[1], at[2]);
+    }
+    Log.info("newcamera: {} of {} new items drawn from the half-way camera{}", carried.size(), items.size(), named);
+  }
+}
+
+// The last tick's quad `j` with its corners at others of that tick's (a draw and its corner, each), where they were and in
+// their colours: a draw it did not make.
+DrawRecord made_up_quad(u32 j, const std::array<std::pair<u32, u32>, 4>& corners) {
+  DrawRecord quad = sPrevDraws[j];
+  quad.madeUp = true;
+  const bool worlds = sPrevWorldPositions.size() == sPrevPositions.size();
+  const size_t size = quad.key.vtxSize;
+  const bool raws = size != 0 && std::all_of(corners.begin(), corners.end(), [&](const auto& corner) {
+    return sPrevDraws[corner.first].raw + (corner.second + 1) * size <= sPrevRaw.size();
+  });
+  quad.first = static_cast<u32>(sPrevPositions.size());
+  if (raws) {
+    quad.raw = static_cast<u32>(sPrevRaw.size());
+  }
+  for (const auto& [draw, v] : corners) {
+    const size_t from = sPrevDraws[draw].first + size_t(v) * 3;
+    for (size_t c = 0; c < 3; ++c) {
+      sPrevPositions.push_back(float{sPrevPositions[from + c]});
+      if (worlds) {
+        sPrevWorldPositions.push_back(float{sPrevWorldPositions[from + c]});
+      }
+    }
+    for (size_t b = 0; raws && b < size; ++b) {
+      sPrevRaw.push_back(u8{sPrevRaw[sPrevDraws[draw].raw + v * size + b]});
+    }
+  }
+  quad.radius = 0.f;
+  std::fill(std::begin(quad.centroid), std::end(quad.centroid), 0.f);
+  const float* at = &sPrevPositions[quad.first];
+  for (u32 v = 0; v < 4; ++v) {
+    for (u32 c = 0; c < 3; ++c) {
+      quad.centroid[c] += at[v * 3 + c] / 4.f;
+    }
+  }
+  for (u32 v = 0; v < 4; ++v) {
+    const float dx = at[v * 3] - quad.centroid[0];
+    const float dy = at[v * 3 + 1] - quad.centroid[1];
+    const float dz = at[v * 3 + 2] - quad.centroid[2];
+    quad.radius = std::max(quad.radius, std::sqrt(dx * dx + dy * dy + dz * dz));
+  }
+  quad.posHash = fnv(0xCBF29CE484222325ull, at, 12 * sizeof(float));
+  return quad;
+}
+
+// The last piece of the row of quads that goes on from piece `i`: each next one, of the same task and shape, starts at
+// the edge the one before ends at. `fold` gives a rear corner the front one it lies behind, and a front one itself.
+u32 row_end(const std::vector<DrawRecord>& draws, const std::vector<float>& positions, u32 i,
+            const std::array<u32, 4>& fold) {
+  const auto follows = [&](const DrawRecord& a, const DrawRecord& b) {
+    if (b.task != a.task || b.madeUp || b.posCount != a.posCount || !(b.key == a.key) || b.stages != a.stages ||
+        b.additive != a.additive) {
+      return false;
+    }
+    for (u32 v = 0; v < 4; ++v) {
+      const float* end = &positions[a.first + v * 3];
+      if (fold[v] != v && !std::equal(end, end + 3, &positions[b.first + fold[v] * 3])) {
+        return false;
+      }
+    }
+    return true;
+  };
+  std::vector<u32> row{i};
+  while (true) {
+    u32 next = row.back();
+    for (u32 k = 0; k < draws.size(); ++k) {
+      if (std::find(row.begin(), row.end(), k) == row.end() && follows(draws[row.back()], draws[k])) {
+        next = k;
+        break;
+      }
+    }
+    if (next == row.back()) {
+      return next;
+    }
+    row.push_back(next);
+  }
+}
+
+// The new pieces of a row that quads join at the front (a blade's trail: AURORA_REPLAY_ITEM_GROWS, _PART_SLIDES), each
+// paired with the previous tick's front piece folded onto its front edge. They come out of the place the row began at
+// then, and the pieces behind them have moved on from the same edge, so the row stays whole between the ticks. The
+// folded quads are draws of the previous tick's that it did not make, added after its own.
+void grow_new_pieces(std::vector<s32>& pair) {
+  struct Row {
+    s32 front = -1;         // this tick's piece that was the front one
+    std::vector<u32> fresh; // ... and those that came in before it
+  };
+  absl::flat_hash_map<u32, Row> rows; // by the previous tick's front piece
+  if (sItemsOn && !sItemGrows.empty()) {
+    absl::flat_hash_map<u32, s32> only; // the one draw of each previous item a row grows from, -1 for several
+    for (const u32 item : sItemGrows) {
+      if (item != 0) {
+        only.try_emplace(item, -2);
+      }
+    }
+    for (u32 j = 0; j < sPrevDraws.size() && !only.empty(); ++j) {
+      if (const auto it = only.find(sPrevDraws[j].item); it != only.end()) {
+        it->second = it->second == -2 ? static_cast<s32>(j) : -1;
+      }
+    }
+    for (u32 i = 0; i < sDraws.size(); ++i) {
+      const u32 item = sDraws[i].item;
+      const u32 from = item != 0 && item <= sItemGrows.size() ? sItemGrows[item - 1] : 0;
+      if (from != 0 && pair[i] < 0 && only[from] >= 0) {
+        rows[static_cast<u32>(only[from])].fresh.push_back(i);
+      }
+    }
+  }
+  if (sTunables.byName != 0.f) {
+    for (const auto& [name, list] : named_draws(sDraws)) {
+      std::vector<u32> fresh;
+      for (const u32 i : list) {
+        if (!sDraws[i].slides || sDraws[i].item != 0) {
+          continue;
+        }
+        if (pair[i] >= 0) {
+          if (!fresh.empty() && sPrevDraws[pair[i]].name == name) {
+            rows[static_cast<u32>(pair[i])].fresh = std::move(fresh);
+          }
+          break;
+        }
+        fresh.push_back(i);
+      }
+    }
+  }
+  if (rows.empty()) {
+    return;
+  }
+  for (u32 i = 0; i < sDraws.size(); ++i) {
+    if (const auto it = pair[i] >= 0 ? rows.find(static_cast<u32>(pair[i])) : rows.end(); it != rows.end()) {
+      it->second.front = static_cast<s32>(i);
+    }
+  }
+  for (const auto& [j, row] : rows) {
+    if (row.front < 0) {
+      continue; // it was turned away from its last place: the row is drawn as the tick has it
+    }
+    const auto& front = sDraws[row.front];
+    const auto same = [&](const DrawRecord& a, u32 v, const DrawRecord& b, u32 w) {
+      return std::equal(&sPositions[a.first + v * 3], &sPositions[a.first + v * 3] + 3, &sPositions[b.first + w * 3]);
+    };
+    // The front piece shares its front edge with the last of the new ones: which of a piece's corners that edge is,
+    // and which lies behind which, is read from the two.
+    std::array<u32, 4> fold{};
+    bool found = false;
+    for (const u32 i : row.fresh) {
+      const auto& r = sDraws[i];
+      if (found || r.key.vtxCount != 4 || front.key.vtxCount != 4 || r.posCount != 3) {
+        continue;
+      }
+      std::array<s32, 4> to{-1, -1, -1, -1};
+      u32 shared = 0;
+      for (u32 v = 0; v < 4; ++v) {
+        for (u32 w = 0; w < 4; ++w) {
+          if (same(r, v, front, w) && to[v] < 0) {
+            to[v] = static_cast<s32>(w);
+            to[w] = static_cast<s32>(w);
+            ++shared;
+          }
+        }
+      }
+      if (shared == 2 && std::find(to.begin(), to.end(), -1) == to.end()) {
+        std::copy(to.begin(), to.end(), fold.begin());
+        found = true;
+      }
+    }
+    if (!found) {
+      continue;
+    }
+    const DrawRecord folded = made_up_quad(j, {{{j, fold[0]}, {j, fold[1]}, {j, fold[2]}, {j, fold[3]}}});
+    const s32 index = static_cast<s32>(sPrevDraws.size());
+    sPrevDraws.push_back(folded);
+    for (const u32 i : row.fresh) {
+      const auto& r = sDraws[i];
+      if (r.key.vtxCount == 4 && r.posCount == 3 && r.key.vtxSize == folded.key.vtxSize && r.key.fmt == folded.key.fmt &&
+          r.key.prim == folded.key.prim && r.stages == folded.stages && r.additive == folded.additive) {
+        pair[i] = index;
+      }
+    }
+    // The other end: as many pieces as came in have left it. The last that stayed reaches back to where the row ended
+    // then, or every picture between ticks cuts the tip off square (Aika's boomerang, `sirens` tick 10873).
+    const u32 rear = row_end(sDraws, sPositions, static_cast<u32>(row.front), fold);
+    const u32 was = pair[rear] >= 0 ? static_cast<u32>(pair[rear]) : 0;
+    const u32 tip = pair[rear] >= 0 ? row_end(sPrevDraws, sPrevPositions, was, fold) : was;
+    if (tip != was) {
+      std::array<std::pair<u32, u32>, 4> corners;
+      for (u32 v = 0; v < 4; ++v) {
+        corners[v] = {fold[v] == v ? was : tip, v};
+      }
+      pair[rear] = static_cast<s32>(sPrevDraws.size());
+      sPrevDraws.push_back(made_up_quad(was, corners));
+    }
+  }
+}
+
 void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Affine>>& moves) noexcept {
   const size_t n = sDraws.size();
   const size_t m = sPrevDraws.size();
@@ -2284,6 +3543,9 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   // character's five-stage strip paired with an additive spark quad of the same shape drew a
   // dark red shard half way from the spark to the strip (session 35's live battle, tick 13138).
   const auto may_pair = [](const DrawRecord& p, const DrawRecord& r) noexcept {
+    if (!items_agree(p, r)) {
+      return false;
+    }
     if (sTunables.sameMaterial != 0.f && (p.stages != r.stages || p.additive != r.additive)) {
       return false;
     }
@@ -2312,8 +3574,8 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
     const float dz = at[2] - r.centroid[2];
     return dx * dx + dy * dy + dz * dz;
   };
-  const auto close = [&moved_out2](const DrawRecord& p, const DrawRecord& r) noexcept {
-    if (draw_close_enough(p, r)) {
+  const auto close = [&moved_out2](const DrawRecord& p, const DrawRecord& r, bool grown = false) noexcept {
+    if (draw_close_enough(p, r, grown)) {
       return true;
     }
     if (sTunables.farCamera == 0.f) {
@@ -2326,17 +3588,111 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
     const auto length = [](const float* c) { return std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]); };
     const float limit = sTunables.jumpAbs + sTunables.jumpRel * std::max(length(p.centroid), length(r.centroid));
     const float big = std::max(p.radius, r.radius);
-    return out2 <= limit * limit && (big < 1e-6f || std::min(p.radius, r.radius) >= 0.5f * big);
+    return out2 <= limit * limit && (grown || big < 1e-6f || std::min(p.radius, r.radius) >= 0.5f * big);
   };
+  // How many times further than close lets it a pair went.
+  const auto times_too_far = [&moved_out2](const DrawRecord& p, const DrawRecord& r) noexcept {
+    const auto length = [](const float* c) { return std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]); };
+    const float limit = sTunables.jumpAbs + sTunables.jumpRel * std::max(length(p.centroid), length(r.centroid));
+    const float jump2 =
+        sTunables.farCamera != 0.f ? std::min(draw_distance2(p, r), moved_out2(p, r)) : draw_distance2(p, r);
+    return limit > 0.f ? std::sqrt(jump2) / limit : std::numeric_limits<float>::max();
+  };
+  // Whether an item grew whole: its draws line up one for one with those it had, each the same shape, none got smaller
+  // and none grew more than itemGrow times. A spell's shell of 35 strips half as large again a tick on, the strips by
+  // its pole more than twice (skies-eternal, Aura of Denial, moves 0,1,4,5, tick 24212): those were turned away as other
+  // shapes and drawn at their full size half way, and a few paired with the next ring in and shrank, a dark band across
+  // the picture. An effect that starts over gets smaller, and is not one that grew.
+  const auto item_grew = [&may_pair](std::span<const std::pair<u32, u32>> pairs, size_t now, size_t before) {
+    if (sTunables.itemGrow == 0.f || pairs.size() != now || pairs.size() != before) {
+      return false;
+    }
+    return std::all_of(pairs.begin(), pairs.end(), [&may_pair](const std::pair<u32, u32>& pair) {
+      const auto& r = sDraws[pair.first];
+      const auto& p = sPrevDraws[pair.second];
+      return r.key == p.key && may_pair(p, r) && r.radius >= 0.99f * p.radius && r.radius <= sTunables.itemGrow * p.radius;
+    });
+  };
+  // Before anything is guessed: the draws of an item, with those of the item it was in the
+  // previous tick (aurora_replay_item_pairs). What is left of such an item, and no other draw,
+  // may still pair with what is left of its previous one below.
+  std::vector<char> byItem(n, 0);
+  u32 drawsInItem = 0;
+  u32 drawsByItem = 0;
+  u32 drawsItemFar = 0;
+  std::vector<SplitItem> splitItems;
+  TurnedItems turnedItems;
+  if (sItemsOn) {
+    IndexGroups<u32> now;
+    IndexGroups<u32> before;
+    now.build(static_cast<u32>(n), [](u32 i) { return sDraws[i].view >= 0 ? sDraws[i].item : 0; });
+    before.build(static_cast<u32>(m), [](u32 j) { return sPrevDraws[j].view >= 0 ? sPrevDraws[j].item : 0; });
+    std::vector<std::pair<u32, u32>> found;
+    struct Aligned {
+      u32 item;
+      size_t end; // where its pairs end in found
+      bool grew;  // item_grew
+    };
+    std::vector<Aligned> ends;
+    for (const auto& [item, group] : now.slot) {
+      if (item == 0) {
+        continue;
+      }
+      const auto cur = now.find(item);
+      drawsInItem += static_cast<u32>(cur.size());
+      if (const u32 was = previous_item(item); was != 0) {
+        const size_t first = found.size();
+        const auto had = before.find(was);
+        align_item(cur, had, item_move(item, was), found);
+        ends.push_back({item, found.size(), item_grew(std::span(found).subspan(first), cur.size(), had.size())});
+      }
+    }
+    size_t at = 0;
+    for (const auto& [item, end, grew] : ends) {
+      SplitItem split{item, 0, {}, item_carrier(item)};
+      for (; at < end; ++at) {
+        const auto [i, j] = found[at];
+        const auto& p = sPrevDraws[j];
+        const auto& r = sDraws[i];
+        if (used[j] || !may_pair(p, r)) {
+          continue;
+        }
+        if (!close(p, r, grew)) {
+          ++drawsItemFar;
+          // One that changed its size is no longer the same shape: it says nothing of how far the item went.
+          const float big = std::max(p.radius, r.radius);
+          if (grew || big < 1e-6f || std::min(p.radius, r.radius) >= 0.5f * big) {
+            split.far.emplace_back(i, j);
+            split.over = std::max(split.over, times_too_far(p, r));
+          }
+          continue;
+        }
+        take(i, j);
+        byItem[i] = 1;
+        ++drawsByItem;
+        ++split.near;
+        stillPaired += p.key == r.key && p.posHash == r.posHash;
+      }
+      if (sTunables.itemWhole != 0.f && !split.far.empty() &&
+          (split.near != 0 || (split.with != 0 && sTunables.itemCarried != 0.f))) {
+        splitItems.push_back(std::move(split));
+      }
+    }
+  }
+  sStats.drawsInItem = drawsInItem;
+  sStats.drawsByItem = drawsByItem;
+  sStats.drawsItemFar = drawsItemFar;
   // First, draws that did not move: the same shape, coordinates and positions in both
   // ticks. Text and HUD quads are alike in everything else (each glyph a texture of its own,
   // drawn with the same coordinates), so a letter typed in the middle would otherwise shift
   // every later letter's pair by one.
   {
     IndexGroups<Still> still;
-    stillPaired = 0;
     still.build(static_cast<u32>(m), [](u32 j) { return Still{sPrevDraws[j].key, sPrevDraws[j].posHash}; });
     for (size_t i = 0; i < n; ++i) {
+      if (pair[i] >= 0) {
+        continue;
+      }
       const auto group = still.find(Still{sDraws[i].key, sDraws[i].posHash});
       if (group.empty()) {
         continue;
@@ -2345,7 +3701,7 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       // place (a fountain's jet, session 30, ticks 5131 and 5132) differ only in those.
       s32 first = -1;
       for (const u32 j : group) {
-        if (used[j]) {
+        if (used[j] || !items_agree(sPrevDraws[j], sDraws[i])) {
           continue;
         }
         if (same_look(sPrevDraws[j], sDraws[i])) {
@@ -2392,6 +3748,9 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       Moved mv{0.f, j, {}, p.view};
       transform_point(*moves[p.view], p.centroid, mv.at.data());
       mv.x = mv.at[0];
+      if (!std::isfinite(mv.x)) {
+        continue; // it has no place in the order (a NaN breaks the sort)
+      }
       byKey[p.key].push_back(mv);
     }
     // The same, in that order, as arrays of each field, with a batch's worth of entries after
@@ -2446,11 +3805,14 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
     const auto scan = [&](size_t i, const Places& at, bool skipTaken, Candidate* found, size_t cap) {
       const auto& r = sDraws[i];
       const float tol = tol_of(r);
+      const float xhi = r.centroid[0] + tol;
+      if (!std::isfinite(xhi)) {
+        return size_t{0}; // a draw without an end: the window would have none either, and run past the arrays
+      }
       const size_t real = at.x.size() - batch;
       size_t k = static_cast<size_t>(
           std::lower_bound(at.x.begin(), at.x.begin() + static_cast<ptrdiff_t>(real), r.centroid[0] - tol) - at.x.begin());
       size_t count = 0;
-      const float xhi = r.centroid[0] + tol;
       const float cy = r.centroid[1];
       const float cz = r.centroid[2];
       const s32 rv = r.view;
@@ -2484,7 +3846,7 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
               err = std::max(err, std::abs(moved[c] - sPositions[r.first + v * 3 + c]));
             }
           }
-          if (err <= tol) {
+          if (err <= tol && items_agree(p, r)) {
             found[count++] = Candidate{!same_look(p, r), err, j};
           }
         }
@@ -3326,9 +4688,39 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       }
       snap.swap(keep);
     }
+    // A draw with a pose half way (aurora_replay_pose) goes round through it, however far it
+    // turns; dropping only some of a character's draws here left cuffs and hair behind.
+    const auto posed = [&](size_t i) { return sTunables.poses != 0.f && byItem[i] != 0 && sDraws[i].pose >= 0; };
+    if (sTunables.snapItem != 0.f && sItemsOn) {
+      for (size_t i = 0; i < n; ++i) {
+        if (sDraws[i].item != 0 && sDraws[i].view >= 0 && pair[i] >= 0 && !posed(i)) {
+          const auto& r = sDraws[i];
+          auto& item = turnedItems[r.item];
+          ++item.count;
+          item.snaps += snap[i] != 0;
+          if (static_cast<size_t>(r.view) < moves.size() && moves[r.view]) {
+            float at[3];
+            transform_point(*moves[r.view], sPrevDraws[pair[i]].centroid, at);
+            auto it = std::find_if(item.went.begin(), item.went.end(), [&](const auto& w) { return w.view == r.view; });
+            if (it == item.went.end()) {
+              it = item.went.insert(it, {r.view, 0, {}});
+            }
+            ++it->draws;
+            for (int c = 0; c < 3; ++c) {
+              it->sum[c] += r.centroid[c] - at[c];
+            }
+          }
+        }
+      }
+      for (size_t i = 0; i < n; ++i) {
+        snap[i] = snap[i] != 0 || (sDraws[i].view >= 0 && held_as(turnedItems, sDraws[i].item) != nullptr);
+      }
+      // Nor do those of its draws that went too far come back (settle_split_items).
+      std::erase_if(splitItems, [&](const SplitItem& split) { return held_as(turnedItems, split.item) != nullptr; });
+    }
     u32 snapped = 0;
     for (size_t i = 0; i < n; ++i) {
-      if (snap[i]) {
+      if (snap[i] && !posed(i)) {
         pair[i] = -1;
         ++snapped;
       }
@@ -3389,6 +4781,19 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
         return j >= 0 && j < static_cast<ptrdiff_t>(n) && pair[j] >= 0 && pair[j] == j + d;
       };
       if (b == a || alike_before(a + d - 1) || alike_before(b + d + 1) || !(shifted(a - 1) || shifted(b + 1))) {
+        return false;
+      }
+      // Nothing shifted where both ticks drew as many draws and the last one had the same run at the same
+      // place, between the same two draws: the window slid past its own tiles instead (the crew list sliding in
+      // 83 units a tick, each column of tiles paired 11 to 13 units off with the next one's last place, black
+      // between them: Change Crew, tick 2560). A list already scrolling is told by its motion (steady, below).
+      bool samePlace = n == m;
+      for (ptrdiff_t j = a - 1; j <= b + 1 && samePlace; ++j) {
+        const bool now = j >= 0 && j < static_cast<ptrdiff_t>(n) && sDraws[j].view < 0;
+        const bool before = j >= 0 && j < static_cast<ptrdiff_t>(m) && sPrevDraws[j].view < 0;
+        samePlace = now == before && (!now || glyph(sDraws[j]) == glyph(sPrevDraws[j]));
+      }
+      if (samePlace) {
         return false;
       }
       std::array<float, 3> d0;
@@ -3565,13 +4970,13 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   if (sTunables.texSwap != 0.f) {
     absl::flat_hash_map<std::pair<u64, u64>, std::vector<u32>> crossed; // (previous, this) textures
     for (u32 i = 0; i < n; ++i) {
-      if (pair[i] >= 0 && sPrevDraws[pair[i]].texHash != sDraws[i].texHash) {
+      if (pair[i] >= 0 && !byItem[i] && sPrevDraws[pair[i]].texHash != sDraws[i].texHash) {
         crossed[{sPrevDraws[pair[i]].texHash, sDraws[i].texHash}].push_back(i);
       }
     }
     const auto cost = [&near2](size_t j, size_t i) { return near2(sPrevDraws[j], sDraws[i]); };
     for (u32 i = 0; i < n; ++i) {
-      if (pair[i] < 0 || sPrevDraws[pair[i]].texHash == sDraws[i].texHash) {
+      if (pair[i] < 0 || byItem[i] || sPrevDraws[pair[i]].texHash == sDraws[i].texHash) {
         continue;
       }
       const auto j = static_cast<size_t>(pair[i]);
@@ -3620,26 +5025,83 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   // whose name was said twice, keeps the pairs found above, as every draw with no name does; none of those
   // passes sees a name, so naming one thing changes no other's pair.
   const std::vector<s32> unnamed = pair; // what the cut test judges by
+  settle_split_items(splitItems, pair);
+  if (sItemsOn && sTunables.itemTwins != 0.f) {
+    absl::flat_hash_map<u32, u32> found; // by item: how many of its draws have a partner
+    for (size_t i = 0; i < n; ++i) {
+      found[sDraws[i].item] += pair[i] >= 0;
+    }
+    const auto on_view = [](const DrawRecord& r) {
+      return r.item != 0 && r.view >= 0 && r.identity && r.posCount == 3;
+    };
+    std::vector<u32> left;
+    for (u32 i = 0; i < n; ++i) {
+      if (pair[i] < 0 && !sDraws[i].additive && on_view(sDraws[i]) && found[sDraws[i].item] != 0) {
+        left.push_back(i);
+      }
+    }
+    if (!left.empty()) {
+      IndexGroups<Still> paired;
+      paired.build(static_cast<u32>(n), [](u32 i) { return Still{sDraws[i].key, sDraws[i].posHash}; });
+      absl::flat_hash_set<s32> shared;        // the last tick's draws two of this one's go from
+      std::vector<std::pair<u32, s32>> twins; // given at the end: a twin is of a draw with a partner of its own
+      for (const u32 i : left) {
+        for (const u32 k : paired.find(Still{sDraws[i].key, sDraws[i].posHash})) {
+          if (pair[k] >= 0 && on_view(sDraws[k]) && sDraws[k].item == sDraws[i].item &&
+              sDraws[k].view == sDraws[i].view && may_pair(sPrevDraws[pair[k]], sDraws[i]) &&
+              shared.insert(pair[k]).second) {
+            twins.emplace_back(i, pair[k]);
+            break;
+          }
+        }
+      }
+      for (const auto& [i, j] : twins) {
+        pair[i] = j;
+      }
+    }
+  }
   if (sTunables.byName != 0.f) {
     const auto now = named_draws(sDraws);
     if (!now.empty()) {
       const auto before = named_draws(sPrevDraws);
-      for (const auto& [name, list] : now) {
+      for (const auto& [name, every] : now) {
         const auto was = before.find(name);
-        if (list.empty() || (was != before.end() && was->second.size() != list.size())) {
+        const bool slides = std::any_of(every.begin(), every.end(), [](u32 i) { return sDraws[i].slides; });
+        if (every.empty() || (was != before.end() && (was->second.empty() || (!slides && was->second.size() != every.size())))) {
           continue; // said twice, or now or then
         }
+        if (sItemsOn && sDraws[every.front()].item != 0) {
+          continue; // the caller's scene has said which thing it is; crossed=1 counts where the two differ
+        }
         if (was == before.end()) {
-          for (const u32 i : list) {
+          for (const u32 i : every) {
             pair[i] = -1;
           }
           continue;
         }
-        const auto& then = was->second;
+        std::vector<u32> then = was->second;
+        std::vector<u32> list = every;
+        if (slides) {
+          // A row that pieces join and leave: those that were there, by their numbers. The rest are new.
+          list.clear();
+          then.clear();
+          for (size_t k = 0, l = 0; k < every.size(); ++k) {
+            const u32 part = sDraws[every[k]].namePart;
+            while (l < was->second.size() && sPrevDraws[was->second[l]].namePart < part) {
+              ++l;
+            }
+            if (l < was->second.size() && sPrevDraws[was->second[l]].namePart == part) {
+              list.push_back(every[k]);
+              then.push_back(was->second[l]);
+            } else {
+              pair[every[k]] = -1;
+            }
+          }
+        }
         const auto same_piece = [&](size_t k) {
           const auto& p = sPrevDraws[then[k]];
           const auto& r = sDraws[list[k]];
-          return p.part == r.part && shape(p.key) == shape(r.key) && p.stages == r.stages && p.additive == r.additive;
+          return p.namePart == r.namePart && shape(p.key) == shape(r.key) && p.stages == r.stages && p.additive == r.additive;
         };
         bool same = true;
         for (size_t k = 0; k < list.size() && same; ++k) {
@@ -3675,15 +5137,78 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       }
       named += static_cast<u32>(list.size());
       for (const u32 i : list) {
-        wrong += pair[i] >= 0 && (sPrevDraws[pair[i]].name != name || sPrevDraws[pair[i]].part != sDraws[i].part);
+        wrong += pair[i] >= 0 && (sPrevDraws[pair[i]].name != name || sPrevDraws[pair[i]].namePart != sDraws[i].namePart);
       }
     }
     Log.info("named draws: {} of {} paired with another thing's", wrong, named);
+    // A caller with a scene knows most of its things by their items, and few by name. A line of their own: they are
+    // many, and paired by the item, so none being wrong says little. How many found their item's own draw says whether
+    // the scene still tells them apart.
+    if (sItemsOn) {
+      u32 inItem = 0;
+      u32 byItem = 0;
+      u32 crossed = 0;
+      for (size_t i = 0; i < n; ++i) {
+        const auto& r = sDraws[i];
+        if (r.item == 0 || r.view < 0) {
+          continue;
+        }
+        ++inItem;
+        if (pair[i] >= 0) {
+          const bool agree = items_agree(sPrevDraws[pair[i]], r);
+          byItem += agree;
+          crossed += !agree;
+        }
+      }
+      Log.info("item draws: {} of {} paired with another item's, {} with their own", crossed, inItem, byItem);
+    }
   }
+  grow_new_pieces(pair);
   u32 drawsMatched = 0;
   u32 drawsRigid = 0;
   u32 uvCounts[5] = {};
   u32 stepAdditive = 0;
+  // Light laid over the whole picture (a flash) is one quad on the same corners each time. When a second begins while
+  // the first still fades, the picture half way had the first half faded and the second in full, brighter than either
+  // tick (Rain of Swords, moves 0,1,4,5, tick 30956: 110, then 73 and 57 more, and 148 between). So where the number
+  // of them on one place changes, those that are there in both ticks are drawn as the tick has them.
+  if (sTunables.overlays != 0.f) {
+    const auto overlay = [](const DrawRecord& d) { return d.additive && d.view < 0 && d.nearPlane == 0.f && d.clrCount != 0; };
+    absl::flat_hash_map<u64, s32> more; // by place: how many more there are than the tick before
+    for (const auto& d : sDraws) {
+      if (overlay(d)) {
+        ++more[d.posHash];
+      }
+    }
+    if (!more.empty()) {
+      for (const auto& d : sPrevDraws) {
+        if (const auto it = overlay(d) ? more.find(d.posHash) : more.end(); it != more.end()) {
+          --it->second;
+        }
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const auto& r = sDraws[i];
+        if (pair[i] >= 0 && overlay(r) && more[r.posHash] != 0 && sPrevDraws[pair[i]].posHash == r.posHash) {
+          pair[i] = -1;
+        }
+      }
+    }
+  }
+  // A body that is held goes with the half-way camera, as what it stands on does.
+  if (!turnedItems.empty()) {
+    const auto back = camera_back(moves);
+    for (size_t i = 0; i < n; ++i) {
+      const auto& r = sDraws[i];
+      if (pair[i] >= 0 || r.pose >= 0 || !r.identity || r.posCount != 3 || r.view < 0 ||
+          static_cast<size_t>(r.view) >= back.size() || !back[r.view]) {
+        continue;
+      }
+      if (const TurnedItem* held = held_as(turnedItems, r.item); held != nullptr) {
+        pair[i] = stood_still(r, back_with(*held, r.view, *back[r.view]));
+      }
+    }
+  }
+  carry_new_items(pair, moves);
   // Each pair's fits write only its own record, so they are found in chunks on the workers;
   // each view's camera screw first (camera_screw would work it out at its first use).
   std::vector<CameraScrew> screws(moves.size());
@@ -3706,7 +5231,12 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       auto& r = sDraws[i];
       r.match = pair[i];
       counts.matched += pair[i] >= 0;
+      r.lens = LensClear;
       if (pair[i] >= 0) {
+        r.lens = lens_hold(r, sPrevDraws[pair[i]]);
+        if (r.lens == LensClear) {
+          r.lens = puff_hold(r, sPrevDraws[pair[i]], sTunables.lensPuff);
+        }
         fit_rigid(r, sPrevDraws[pair[i]]);
         if (r.view >= 0 && static_cast<size_t>(r.view) < moves.size() && moves[r.view]) {
           camera_screw(r, sPrevDraws[pair[i]], *moves[r.view], screws[r.view], stillPair[i] == pair[i]);
@@ -3770,21 +5300,22 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
         }
       }
       Log.info("  draw {}: n {} uv {:x} view {} at {:.1f},{:.1f},{:.1f} from #{} at {:.1f},{:.1f},{:.1f} uv {:x} r {:.1f} "
-               "vmax {:.2f} id {}", i, r.key.vtxCount, r.key.uvHash & 0xFFFFFF, r.view, r.centroid[0], r.centroid[1],
+               "vmax {:.2f} id {} item {} from {} (was {})", i, r.key.vtxCount, r.key.uvHash & 0xFFFFFF, r.view, r.centroid[0], r.centroid[1],
                r.centroid[2], r.match, p ? p->centroid[0] : 0.f, p ? p->centroid[1] : 0.f, p ? p->centroid[2] : 0.f,
-               p ? p->key.uvHash & 0xFFFFFF : 0, r.radius, vmax, r.identity);
+               p ? p->key.uvHash & 0xFFFFFF : 0, r.radius, vmax, r.identity, r.item, p ? p->item : 0, previous_item(r.item));
     }
   }
   sStillPaired = stillPaired;
   sStats.draws = static_cast<u32>(n);
   // Pairs near only with the camera's move out count as too far for the cut test, as before.
+  // Not while the camera is kept apart: its move is not the scene's, however far it went.
   // It goes by the pairs found without names: a cut is a cut whether or not the game names things.
   // A surface's rows that moved far together say nothing of the camera, either way.
   u32 farAsDrawn = 0;
   drawsMatched = 0;
   for (size_t i = 0; i < n; ++i) {
     drawsMatched += unnamed[i] >= 0;
-    if (unnamed[i] >= 0 && !draw_close_enough(sPrevDraws[unnamed[i]], sDraws[i])) {
+    if (!sCameraApart && unnamed[i] >= 0 && !draw_close_enough(sPrevDraws[unnamed[i]], sDraws[i])) {
       if (inSheet[i] != 0) {
         --drawsMatched;
         continue;
@@ -3802,15 +5333,15 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   rejected += drawsRejected;
 }
 
-// camera=1, when the tick closes: its records' matrices and its position draws' positions
-// under a view taken into world space (by the inverse of their view), for its own pictures
-// and the next tick's; and the pairs that both have world versions, while the two ticks'
+// camera=1 or aurora_replay_camera_apart, when the tick closes: its records' matrices and its
+// position draws' positions under a view taken into world space (by the inverse of their view),
+// for its own pictures and the next tick's; and the pairs that both have world versions, while the two ticks'
 // views pair (as many in each, in order), blend there: their turns and rigid fits are worked
 // out again from the world versions.
 void prepare_world() noexcept {
   sWorldRecords.clear();
   sWorldPositions.clear();
-  if (sTunables.camera == 0.f || sRelViews.empty()) {
+  if ((sTunables.camera == 0.f && !sCameraApart) || sRelViews.empty()) {
     return;
   }
   const bool paired = sViews.size() == sPrevViews.size() && sPrevHasAnchor;
@@ -3896,6 +5427,153 @@ void prepare_world() noexcept {
   }
   std::swap(sPositions, sWorldPositions);
   std::swap(sPrevPositions, sPrevWorldPositions);
+}
+
+// Whether a draw's vertices have this tick's own turn in its pose although the draw turned a good way
+// since the last tick: the caller held it, as nothing said which way round it went (a node whose keys
+// are half a turn apart). `then` is null for a draw without a pair, whose turn is not known.
+bool turn_held(const float* then, const float* half, const float* now, u32 n) noexcept {
+  float ca[3] = {};
+  float cm[3] = {};
+  float cb[3] = {};
+  for (u32 v = 0; v < n * 3; ++v) {
+    ca[v % 3] += then != nullptr ? then[v] / static_cast<float>(n) : 0.f;
+    cm[v % 3] += half[v] / static_cast<float>(n);
+    cb[v % 3] += now[v] / static_cast<float>(n);
+  }
+  float size = 0.f;
+  float strayed = 0.f;
+  float turned = 0.f;
+  for (u32 v = 0; v < n * 3; ++v) {
+    const u32 c = v % 3;
+    const float b = now[v] - cb[c];
+    const float m = half[v] - cm[c] - b;
+    const float a = then != nullptr ? then[v] - ca[c] - b : 0.f;
+    size += b * b;
+    strayed += m * m;
+    turned += a * a;
+  }
+  // The pose within a fiftieth of the draw's size; the last tick half its size away or more (some 30 degrees).
+  return strayed <= 0.0004f * size && (then == nullptr || turned >= 0.25f * size);
+}
+
+// Whether the pictures take a draw straight from its pose to the tick, by those two places alone. The
+// curve through the last tick's vertices as well would fold a draw over that turned end for end.
+bool goes_onward(const DrawRecord& d, const PoseDraw& pose) noexcept {
+  return pose.placed && d.posCount == 3 && d.key.vtxCount > 1 && d.key.vtxCount == pose.vtxCount &&
+         turn_held(d.match >= 0 ? &sPrevPositions[sPrevDraws[d.match].first] : nullptr, &sPosePositions[pose.first],
+                   &sPositions[d.first], d.key.vtxCount);
+}
+
+// Takes the draws of posed items that have neither a partner nor a pose with their items: half way they stand where the
+// item's own move has them, in the tick's shape. `through`: the items whose draws go through their poses. Aika came
+// into the picture as the camera swung (the opening, tick 22124): the last tick drew 175 of her 372 pieces, 183 more
+// went through her pose, and the 14 left, two rings and a strap, hung in the air where the tick has them.
+u32 go_along(const absl::flat_hash_set<u32>& through) noexcept {
+  if (sCameraApart || sTunables.camera != 0.f) {
+    return 0;
+  }
+  absl::flat_hash_map<u32, Affine> back; // by item: where it stood, were it to go on as from half way
+  for (const auto& pose : sItemPoses) {
+    if (pose.valid && through.contains(pose.item)) {
+      back.try_emplace(pose.item, compose(pose.viewed, pose.viewed));
+    }
+  }
+  u32 taken = 0;
+  for (auto& d : sDraws) {
+    if (d.match >= 0 || d.pose >= 0 || !d.solid || !d.identity || d.posCount != 3 || d.view < 0) {
+      continue;
+    }
+    const auto it = back.find(d.item);
+    if (it == back.end()) {
+      continue;
+    }
+    d.match = stood_still(d, it->second);
+    d.lens = lens_hold(d, sPrevDraws[d.match]);
+    fit_rigid(d, sPrevDraws[d.match]);
+    ++taken;
+  }
+  return taken;
+}
+
+// The poses the pictures of this tick go through: where each posed item is half way between the
+// ticks (its own place as an item blends, by its matrices in the two), and which draws and
+// records keep theirs. Those of an item that is new, or was not placed in both ticks, are
+// dropped, and so are those of a pair another item was given.
+void prepare_poses() noexcept {
+  sStats.posedDraws = 0;
+  if (sPoseDraws.empty()) {
+    return;
+  }
+  const bool worlds = !sRelViews.empty() && sPrevHasAnchor && sViews.size() == sPrevViews.size();
+  for (auto& pose : sItemPoses) {
+    const u32 at = pose.with != 0 ? pose.with : pose.item; // whose place it keeps
+    const u32 was = sItemsOn ? previous_item(at) : 0;
+    Affine back;
+    if (sTunables.poses == 0.f || was == 0 || at >= sItemMatrices.size() || was >= sPrevItemMatrices.size() ||
+        !sItemMatrices[at] || !sPrevItemMatrices[was] || !invert(*sItemMatrices[at], back)) {
+      continue;
+    }
+    const Affine& cur = *sItemMatrices[at];
+    const Affine& prev = *sPrevItemMatrices[was];
+    pose.valid = true;
+    pose.viewed = compose(blend_matrix(prev, cur, prepare_turn(prev, cur), 0.5f), back);
+    Affine prevView;
+    if (worlds && pose.view >= 0 && sRelInvertible[pose.view] &&
+        invert(shift_view(sPrevViews[pose.view], sAnchor), prevView)) {
+      const Affine a = compose(prevView, prev);
+      const Affine b = compose(sRelInverses[pose.view], cur);
+      if (invert(b, back)) {
+        pose.world = compose(blend_matrix(a, b, prepare_turn(a, b), 0.5f), back);
+      }
+    }
+  }
+  const auto keeps = [](s32 pose, bool world, u32 item, u32 was) {
+    const ItemPose& p = sItemPoses[sPoseDraws[pose].pose];
+    return p.valid && p.item == item && was == previous_item(item) && (!world || p.world.has_value());
+  };
+  // A draw without a pair keeps a held pose when others of its item go through theirs: it went too
+  // far for a pair by turning over. With poseFill it keeps any: the last tick may not have drawn it.
+  absl::flat_hash_set<u32> through;
+  for (const auto& d : sDraws) {
+    if (d.pose >= 0 && d.match >= 0 && d.identity && keeps(d.pose, d.world, d.item, sPrevDraws[d.match].item)) {
+      through.insert(d.item);
+    }
+  }
+  const bool fill = sTunables.poseFill != 0.f;
+  const u32 along = fill ? go_along(through) : 0;
+  u32 alone = 0;
+  for (auto& d : sDraws) {
+    if (d.pose < 0) {
+      continue;
+    }
+    auto& pose = sPoseDraws[d.pose];
+    pose.onward = through.contains(d.item) && goes_onward(d, pose);
+    if (fill && !pose.onward && d.match < 0 && through.contains(d.item) && d.identity && pose.placed &&
+        d.posCount == 3 && d.key.vtxCount == pose.vtxCount) {
+      pose.onward = true;
+      ++alone;
+    }
+    if (d.match < 0 && pose.onward && keeps(d.pose, d.world, d.item, previous_item(d.item))) {
+      ++sStats.posedDraws;
+      continue;
+    }
+    if (d.match < 0 || !d.identity || !keeps(d.pose, d.world, d.item, sPrevDraws[d.match].item)) {
+      d.pose = -1;
+      continue;
+    }
+    d.rigid = false; // it goes through its pose, not along an arc
+    ++sStats.posedDraws;
+  }
+  if ((sTunables.debug != 0.f || sTunables.cutLog != 0.f) && along + alone != 0) {
+    Log.info("posefill: {} draws without a partner go with their items, {} more by their poses", along, alone);
+  }
+  for (auto& r : sCurrent) {
+    if (r.pose >= 0 && (r.match < 0 || !keeps(r.pose, r.world, r.item, sPrevious[r.match].item))) {
+      r.pose = -1;
+    }
+    sStats.posedDraws += r.pose >= 0;
+  }
 }
 
 // A skinned model's strips share their seam vertices (each strip a draw of its own), and a
@@ -4484,7 +6162,7 @@ absl::flat_hash_map<u64, std::vector<u32>> named_records(const std::vector<Recor
     }
   }
   for (auto& [name, list] : named) {
-    std::stable_sort(list.begin(), list.end(), [&](u32 a, u32 b) { return records[a].part < records[b].part; });
+    std::stable_sort(list.begin(), list.end(), [&](u32 a, u32 b) { return records[a].namePart < records[b].namePart; });
   }
   for (const u64 name : sharedNames) {
     named[name].clear();
@@ -4496,7 +6174,9 @@ absl::flat_hash_map<u64, std::vector<u32>> named_records(const std::vector<Recor
 // took and no name owns, whatever its textures (the name proved them no guide), or none. Drachma's Tackle (tick
 // 39054): the orb in his hand, whose matrices several things share, had taken those of a sprite 19 units above it,
 // and half way hung beside his head although every sprite round it was put right by its name.
-void rematch_unnamed(std::vector<bool>& taken) {
+// What the scene says is one item's keeps its item's pair.
+template <typename NearEnough>
+void rematch_unnamed(std::vector<bool>& taken, const NearEnough& nearEnough) {
   std::vector<u32> lost;
   const auto claimed = taken;
   for (size_t i = 0; i < sCurrent.size(); ++i) {
@@ -4504,7 +6184,7 @@ void rematch_unnamed(std::vector<bool>& taken) {
     if (r.match < 0 || (r.name != 0 && claimed[r.match])) {
       continue;
     }
-    if (claimed[r.match]) {
+    if (claimed[r.match] && !items_own(r)) {
       lost.push_back(static_cast<u32>(i));
     } else {
       taken[r.match] = true;
@@ -4516,11 +6196,11 @@ void rematch_unnamed(std::vector<bool>& taken) {
     float nearest = std::numeric_limits<float>::max();
     for (size_t k = 0; k < sPrevious.size(); ++k) {
       const auto& p = sPrevious[k];
-      if (taken[k] || p.name != 0 || !(p.key == r.key)) {
+      if (taken[k] || p.name != 0 || !(p.key == r.key) || items_own(p) || !items_agree(p, r)) {
         continue;
       }
       const float d = distance2(p, r);
-      if (d < nearest && close_enough(p, r)) {
+      if (d < nearest && nearEnough(p, r)) {
         nearest = d;
         r.match = static_cast<s32>(k);
       }
@@ -4540,7 +6220,10 @@ void rematch_unnamed(std::vector<bool>& taken) {
 // with other records than it had, one that shared a record with something else in either tick (strips the CPU put
 // in view space all draw with the identity), or one that moved too far, keeps the pairs found without names.
 // Nothing is counted: the cut test judges by the pairs found without names.
-void match_named_records() {
+// A record of one item keeps its item's pair, as that item's draws do (match_draws). nearEnough is match()'s: the
+// same thing having moved, with the camera's own move taken out while it is kept apart.
+template <typename NearEnough>
+void match_named_records(const NearEnough& nearEnough) {
   if (sTunables.byName == 0.f || sTunables.setsByName == 0.f) {
     return;
   }
@@ -4557,7 +6240,9 @@ void match_named_records() {
     }
     if (was == before.end()) {
       for (const u32 i : list) {
-        sCurrent[i].match = -1;
+        if (!items_own(sCurrent[i])) {
+          sCurrent[i].match = -1;
+        }
       }
       continue;
     }
@@ -4566,27 +6251,31 @@ void match_named_records() {
     for (size_t k = 0; k < list.size() && same; ++k) {
       const auto& p = sPrevious[then[k]];
       const auto& r = sCurrent[list[k]];
-      same = p.key == r.key && p.part == r.part && close_enough(p, r);
+      same = p.key == r.key && p.namePart == r.namePart && nearEnough(p, r);
     }
     if (sTunables.debug >= 3.f && !same) {
       Log.info("  sets of {:x}: {} now, {} before: left to the pairs found without names", name & 0xFFFFFF, list.size(),
                then.size());
     }
     for (size_t k = 0; k < list.size() && same; ++k) {
-      sCurrent[list[k]].match = static_cast<s32>(then[k]);
-      taken[then[k]] = true;
+      if (!items_own(sCurrent[list[k]])) {
+        sCurrent[list[k]].match = static_cast<s32>(then[k]);
+        taken[then[k]] = true;
+      }
     }
   }
-  rematch_unnamed(taken);
+  rematch_unnamed(taken, nearEnough);
 }
 
 // settle_by_place's pairing for a group too big to weigh every record against every one and sort it all (Quake's fire,
 // zone 2 of the late game, tick 52964: 779 puffs before and 717 now, 560,000 pairs, 21 textures): each record offers
 // its nearest few of the previous ones still free, the offers are taken nearest first, and those left without one
 // offer again. False when the group is not all under one view.
+// The records of the scene's items are left out, as in settle_by_place.
+template <typename NearEnough>
 bool nearest_of_many(const std::vector<u32>& list, std::span<const u32> group,
-                     const std::vector<std::optional<Affine>>& moves, absl::flat_hash_map<u32, u32>& nearest,
-                     absl::flat_hash_map<u32, u32>& holder) {
+                     const std::vector<std::optional<Affine>>& moves, const NearEnough& nearEnough,
+                     absl::flat_hash_map<u32, u32>& nearest, absl::flat_hash_map<u32, u32>& holder) {
   const s32 view = sCurrent[list[0]].view;
   if (std::any_of(list.begin(), list.end(), [&](u32 i) { return sCurrent[i].view != view; }) ||
       std::any_of(group.begin(), group.end(), [&](u32 i) { return sPrevious[i].view != view; })) {
@@ -4594,7 +6283,9 @@ bool nearest_of_many(const std::vector<u32>& list, std::span<const u32> group,
   }
   const bool carried = view >= 0 && static_cast<size_t>(view) < moves.size() && moves[view];
   // The free previous ones, as drawn and with the camera's move taken out (pair_distance2).
-  std::vector<u32> prev(group.begin(), group.end());
+  std::vector<u32> prev;
+  prev.reserve(group.size());
+  std::copy_if(group.begin(), group.end(), std::back_inserter(prev), [](u32 i) { return !items_own(sPrevious[i]); });
   std::array<std::vector<float>, 6> at;
   for (auto& a : at) {
     a.resize(prev.size());
@@ -4652,7 +6343,7 @@ bool nearest_of_many(const std::vector<u32>& list, std::span<const u32> group,
       }
       if (taken[o.prev]) {
         again.insert(o.cur);
-      } else if (close_enough(sPrevious[prev[o.prev]], sCurrent[o.cur])) {
+      } else if (nearEnough(sPrevious[prev[o.prev]], sCurrent[o.cur])) {
         nearest[o.cur] = prev[o.prev];
         holder[prev[o.prev]] = o.cur;
         taken[o.prev] = true;
@@ -4684,9 +6375,10 @@ bool nearest_of_many(const std::vector<u32>& list, std::span<const u32> group,
 // partners is judged whole: it takes the nearer pairs when they pair as many, go less than a third as far, and save
 // more than a tenth of its distance from the camera. So a quad that is only a little nearer another's place keeps
 // its textures' (the title logo). A name would not do here: The Judgement's rings each step into the next one's
-// place, and look still; paired each with itself, half way they stand in their own gaps.
-template <typename Distance2>
-void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_between,
+// place, and look still; paired each with itself, half way they stand in their own gaps. The records of the scene's
+// items are left out: they were paired by what they are.
+template <typename Distance2, typename NearEnough>
+void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_between, const NearEnough& nearEnough,
                      const std::vector<std::optional<Affine>>& moves) {
   if (sTunables.setsByPlace == 0.f) {
     return;
@@ -4699,7 +6391,8 @@ void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_be
   constexpr float Ratio = 3.f;
   absl::flat_hash_map<Key, std::vector<u32>> far; // the records of each key that has one paired far off
   for (const auto& r : sCurrent) {
-    if (r.match >= 0 && std::sqrt(distance_between(sPrevious[r.match], r)) > Saved * from_camera(r)) {
+    if (r.match >= 0 && !items_own(r) &&
+        std::sqrt(distance_between(sPrevious[r.match], r)) > Saved * from_camera(r)) {
       far[r.key];
     }
   }
@@ -4707,7 +6400,7 @@ void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_be
     return;
   }
   for (u32 i = 0; i < sCurrent.size(); ++i) {
-    if (const auto it = far.find(sCurrent[i].key); it != far.end()) {
+    if (const auto it = far.find(sCurrent[i].key); it != far.end() && !items_own(sCurrent[i])) {
       it->second.push_back(i);
     }
   }
@@ -4723,13 +6416,16 @@ void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_be
     absl::flat_hash_map<u32, u32> nearest; // by record, the previous one
     absl::flat_hash_map<u32, u32> holder;  // by previous one, the record
     if (list.size() * group.size() > MostOffers) {
-      if (!nearest_of_many(list, group, moves, nearest, holder)) {
+      if (!nearest_of_many(list, group, moves, nearEnough, nearest, holder)) {
         continue;
       }
     } else {
       std::vector<Offer> offers;
       for (const u32 i : list) {
         for (const u32 idx : group) {
+          if (items_own(sPrevious[idx]) || !items_agree(sPrevious[idx], sCurrent[i])) {
+            continue;
+          }
           offers.push_back({distance_between(sPrevious[idx], sCurrent[i]),
                             look_distance(sPrevious[idx].look, sCurrent[i].look), i, idx,
                             sPrevious[idx].textures != sCurrent[i].textures});
@@ -4738,7 +6434,7 @@ void settle_by_place(const IndexGroups<Key>& byKey, const Distance2& distance_be
       std::stable_sort(offers.begin(), offers.end(),
                        [](const Offer& a, const Offer& b) { return Offers{}.before(a, b); });
       for (const auto& o : offers) {
-        if (!nearest.contains(o.cur) && !holder.contains(o.prev) && close_enough(sPrevious[o.prev], sCurrent[o.cur])) {
+        if (!nearest.contains(o.cur) && !holder.contains(o.prev) && nearEnough(sPrevious[o.prev], sCurrent[o.cur])) {
           nearest[o.cur] = o.prev;
           holder[o.prev] = o.cur;
         }
@@ -4943,9 +6639,376 @@ bool camera_cut(float turn, float turnBefore, float gone, float goneBefore, cons
   return sTunables.cutTurnSwing != 0.f && turn > sTunables.cutTurnSwing && apart();
 }
 
+// Takes the partner from a record that several items drew with when none of its draws found one. Such a record pairs
+// with whatever stood in its place (items_agree cannot tell whose it is), so its draws, all new this tick and drawn where
+// the tick has them, would be seen through a lens half way from the last thing's to theirs: a scene change of 768 tiles,
+// each an item of its own, began with a picture shrunk by a fifth (the first battle with Blackbeard, tick 4058). A record
+// that only its colours tell from its partner keeps it, and so does one whose draws have no positions in the stream.
+// So does one whose lens is that of draws that found theirs, then and now: the camera goes on and only the thing is new,
+// and it belongs under the lens of what is round it (a cloud that comes into view as the camera draws back from Fina,
+// ja-battle, tick 4262). Only the lens: the partner stood somewhere else, and half way from there the glint of Sacrulen
+// began beside the one it is cast on (the late game's moves with 0,1,4,5, tick 9147). So it is given a last tick, itself
+// where it is, under the partner's lens.
+void drop_shared_partners() noexcept {
+  if (!sItemsOn) {
+    return;
+  }
+  std::vector<bool> drawn(sCurrent.size(), false);
+  std::vector<bool> paired(sCurrent.size(), false);
+  size_t build = 0;
+  for (const auto& d : sDraws) {
+    while (build < sBuilds.size() && sBuilds[build] <= d.place) {
+      ++build;
+    }
+    if (build == 0) {
+      continue; // drawn with the uniform that stood when the tick began
+    }
+    const u32 record = sBuildRecords[build - 1];
+    drawn[record] = true;
+    paired[record] = paired[record] || d.match >= 0 || d.pose >= 0;
+  }
+  const auto same_lens = [](const Record& a, const Record& b) {
+    return a.m.projType == b.m.projType && std::memcmp(&a.m.proj, &b.m.proj, sizeof(a.m.proj)) == 0;
+  };
+  // One record for each lens that goes on: there are a few in a tick, whatever it draws.
+  std::vector<size_t> goesOn;
+  const auto lens_goes_on = [&](const Record& r) {
+    return std::any_of(goesOn.begin(), goesOn.end(), [&](size_t k) {
+      return same_lens(sCurrent[k], r) && same_lens(sPrevious[sCurrent[k].match], sPrevious[r.match]);
+    });
+  };
+  for (size_t i = 0; i < sCurrent.size(); ++i) {
+    if (sCurrent[i].match >= 0 && paired[i] && !lens_goes_on(sCurrent[i])) {
+      goesOn.push_back(i);
+    }
+  }
+  for (size_t i = 0; i < sCurrent.size(); ++i) {
+    auto& r = sCurrent[i];
+    if (r.match < 0 || !drawn[i] || paired[i] || r.key.posDesc != GX_DIRECT) {
+      continue;
+    }
+    const auto& prev = sPrevious[r.match];
+    if ((r.item != SharedItem && prev.item != SharedItem) || std::memcmp(&prev.m, &r.m, sizeof(Matrices)) == 0) {
+      continue;
+    }
+    if (!lens_goes_on(r)) {
+      r.match = -1;
+      continue;
+    }
+    if (std::memcmp(&prev.m.pos, &r.m.pos, sizeof(r.m.pos)) == 0 &&
+        std::memcmp(&prev.m.nrm, &r.m.nrm, sizeof(r.m.nrm)) == 0) {
+      continue; // it stands where the partner did: the lens is all there is to blend
+    }
+    Record here = r;
+    here.m.proj = prev.m.proj;
+    here.match = -1;
+    if (i < sTurns.size()) {
+      for (u32 k = 0; k < MaxPnMtx; ++k) {
+        sTurns[i][k] = prepare_turn(r.m.pos[k], r.m.pos[k]);
+        sTurns[i][MaxPnMtx + k] = prepare_turn(r.m.nrm[k], r.m.nrm[k]);
+      }
+    }
+    r.match = static_cast<s32>(sPrevious.size());
+    sPrevious.push_back(here);
+  }
+}
+
+// The share of this tick's draws under a view whose item drew nothing in the last one. 0 when there are too few to tell.
+float new_share() noexcept {
+  if (!sItemsOn) {
+    return 0.f;
+  }
+  const auto of_scene = [](const DrawRecord& d) { return d.view >= 0 && d.item != 0 && !d.madeUp; };
+  absl::flat_hash_set<u32> before;
+  for (const auto& d : sPrevDraws) {
+    if (of_scene(d)) {
+      before.insert(d.item);
+    }
+  }
+  u32 drawn = 0;
+  u32 fresh = 0;
+  for (const auto& d : sDraws) {
+    if (of_scene(d)) {
+      ++drawn;
+      fresh += !before.contains(previous_item(d.item));
+    }
+  }
+  return drawn == 0 || static_cast<float>(drawn) < sTunables.cutMin ? 0.f
+                                                                    : static_cast<float>(fresh) / static_cast<float>(drawn);
+}
+
+// Whether anything of the place drawn in both ticks stood still in the world while the camera moved: where it is now is less
+// than a tenth as far from where the camera's move puts it as from where it was. A posed body and what it carries (they
+// have a pose, true or not) say nothing of the place: a fighter can stand on one spot while the scene changes round him.
+// Nor does what is new, whose last tick is made up (carry_new_items).
+bool any_stood_still(const std::vector<std::optional<Affine>>& moves) noexcept {
+  absl::flat_hash_set<u32> bodies;
+  for (const auto& pose : sItemPoses) {
+    bodies.insert(pose.item);
+  }
+  const auto of_place = [&bodies](u32 item) {
+    return !bodies.contains(item) && (item == 0 || item == SharedItem || previous_item(item) != 0);
+  };
+  const auto still = [&moves](s32 view, const float* then, const float* now) {
+    float at[3];
+    transform_point(*moves[view], then, at);
+    const float off = std::hypot(now[0] - at[0], now[1] - at[1], now[2] - at[2]);
+    return off < 0.1f * std::hypot(now[0] - then[0], now[1] - then[1], now[2] - then[2]);
+  };
+  const auto moved = [&moves](s32 view) {
+    return view >= 0 && static_cast<size_t>(view) < moves.size() && moves[view].has_value();
+  };
+  for (const auto& d : sDraws) {
+    if (d.match >= 0 && d.identity && moved(d.view) && of_place(d.item) && !sPrevDraws[d.match].madeUp &&
+        sPrevDraws[d.match].view == d.view && still(d.view, sPrevDraws[d.match].centroid, d.centroid)) {
+      return true;
+    }
+  }
+  for (const auto& r : sCurrent) {
+    if (r.match >= 0 && moved(r.view) && of_place(r.item) && sPrevious[r.match].view == r.view && r.key.posDesc != GX_DIRECT) {
+      const auto a = flat(main_matrix(sPrevious[r.match]));
+      const auto b = flat(main_matrix(r));
+      const float then[3] = {a[3], a[7], a[11]};
+      const float now[3] = {b[3], b[7], b[11]};
+      if (still(r.view, then, now)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// The share of the last tick's draws under a view whose item draws nothing in this one, for the log beside new_share.
+float gone_share() noexcept {
+  absl::flat_hash_set<u32> now;
+  for (const auto& d : sDraws) {
+    if (d.view >= 0 && d.item != 0) {
+      now.insert(previous_item(d.item));
+    }
+  }
+  u32 drawn = 0;
+  u32 gone = 0;
+  for (const auto& d : sPrevDraws) {
+    if (d.view >= 0 && d.item != 0 && !d.madeUp) {
+      ++drawn;
+      gone += !now.contains(d.item);
+    }
+  }
+  return drawn == 0 ? 0.f : static_cast<float>(gone) / static_cast<float>(drawn);
+}
+
+// How far the bodies (items with a pose, true or not, but not what they carry) that are drawn in both ticks went in the
+// world, the camera's move taken out, each in its own size: from the middle of its draws to the furthest of them. A
+// body walks and is thrown by less than its size in a tick; one that goes several is put somewhere else, as a special
+// move's scene ends and the fighters stand in their places again (moves0123, tick 17717; moves0145, tick 21816).
+struct BodySteps {
+  u32 bodies = 0;
+  u32 item = 0;      // the one that went furthest, of those past cutNewJumpFar if there are any
+  float sizes = 0.f; // how far, in its sizes
+  float units = 0.f; // and in the world's units
+};
+BodySteps body_steps(const std::vector<std::optional<Affine>>& moves) noexcept {
+  struct Body {
+    float at[3] = {};
+    u32 draws = 0;
+    float size = 0.f;
+  };
+  absl::flat_hash_map<u32, Body> now;  // by this tick's item
+  absl::flat_hash_map<u32, Body> then; // by the last one's
+  absl::flat_hash_map<u32, s32> views;
+  for (const auto& pose : sItemPoses) {
+    if (pose.with == 0 && previous_item(pose.item) != 0) {
+      now.try_emplace(pose.item);
+      then.try_emplace(previous_item(pose.item));
+    }
+  }
+  // Only what is drawn in the body's first view: a mirror or a shadow map has a place of its own.
+  const auto gather = [](const std::vector<DrawRecord>& draws, absl::flat_hash_map<u32, Body>& bodies,
+                         const auto& in_view) {
+    for (const bool sizes : {false, true}) {
+      for (const auto& d : draws) {
+        const auto it = d.identity && d.view >= 0 ? bodies.find(d.item) : bodies.end();
+        if (it == bodies.end() || !in_view(d)) {
+          continue;
+        }
+        Body& b = it->second;
+        if (sizes) {
+          b.size = std::max(
+              b.size, std::hypot(d.centroid[0] - b.at[0], d.centroid[1] - b.at[1], d.centroid[2] - b.at[2]) + d.radius);
+        } else {
+          ++b.draws;
+          for (int k = 0; k < 3; ++k) {
+            b.at[k] += (d.centroid[k] - b.at[k]) / static_cast<float>(b.draws);
+          }
+        }
+      }
+    }
+  };
+  gather(sDraws, now, [&views](const DrawRecord& d) {
+    return views.try_emplace(previous_item(d.item), d.view).first->second == d.view;
+  });
+  gather(sPrevDraws, then, [&views](const DrawRecord& d) {
+    const auto it = views.find(d.item);
+    return !d.madeUp && it != views.end() && it->second == d.view;
+  });
+  BodySteps steps;
+  const auto further = [](const BodySteps& a, const BodySteps& b) {
+    const bool past[2] = {a.units > sTunables.cutNewJumpFar, b.units > sTunables.cutNewJumpFar};
+    return past[0] != past[1] ? past[0] : a.sizes > b.sizes;
+  };
+  for (const auto& [item, b] : now) {
+    const Body& a = then[previous_item(item)];
+    const auto view = views.find(previous_item(item));
+    if (b.draws == 0 || a.draws == 0 || b.size <= 0.f || view == views.end() ||
+        static_cast<size_t>(view->second) >= moves.size() || !moves[view->second]) {
+      continue;
+    }
+    ++steps.bodies;
+    float at[3];
+    transform_point(*moves[view->second], a.at, at);
+    const float units = std::hypot(b.at[0] - at[0], b.at[1] - at[1], b.at[2] - at[2]);
+    // The larger size of the two: a body that is part drawn in one tick has its middle elsewhere.
+    if (const BodySteps step{steps.bodies, item, units / std::max(a.size, b.size), units}; further(step, steps)) {
+      steps = step;
+    }
+  }
+  return steps;
+}
+
+bool body_jumps(const BodySteps& went, bool afterNewShot) noexcept {
+  const float most =
+      afterNewShot && sTunables.cutNewJumpAfter != 0.f ? sTunables.cutNewJumpAfter : sTunables.cutNewJump;
+  return sTunables.cutNewJump != 0.f && went.sizes > most && went.units > sTunables.cutNewJumpFar;
+}
+
+// Whether a body that jumped was put in its place for another scene, not thrown there: the camera jumps too and
+// something is new, or much is new whatever the camera does (a room comes back round a camera that stands: moves0145,
+// tick 24364), or the tick before began a new shot, whose fighters take their places a tick late (moves0145, tick
+// 20366), a large one by less than its size (the crystal worm, 0.7: moves0145, tick 4623). Shells, flares and flames go
+// as far for their size with none of these. A tick that is held for the last reason begins no shot itself, or a
+// cannonade after a cut would be held to its end.
+bool put_elsewhere(const BodySteps& went, float share, bool cameraJumps, bool afterNewShot) noexcept {
+  const float least = sTunables.cutNewPlace != 0.f ? sTunables.cutNewPlace : 0.05f;
+  return body_jumps(went, afterNewShot) &&
+         (afterNewShot || share > sTunables.cutNewJumpShare || (cameraJumps && share > least));
+}
+
+// Whether a view's camera moves enough for a tick whose picture is mostly new to be another shot (cutNew).
+bool camera_jumps(float turn, float gone) noexcept { return turn > sTunables.cutNewTurn || gone > sTunables.cutNewMove; }
+
+// Adds a draw with its vertices at `at` to what is nearest the eye at each of the grid's points: how far that is, and
+// whether it is the draw's inner side, a back face that its cull mode lets be drawn.
+struct LensNearest {
+  std::array<float, LensColumns * LensRows> far;
+  std::array<bool, LensColumns * LensRows> inner{};
+};
+void lens_nearest(const DrawRecord& d, const float* at, LensNearest& out) noexcept {
+  any_triangle(d.key.prim, d.key.vtxCount, [&](u32 i, u32 j, u32 k) {
+    const LensTriangle t{at + i * 3, at + j * 3, at + k * 3};
+    // GX's front is clockwise as seen, and every other triangle of a strip is wound the other way.
+    const bool front = (t.volume > 0.f) != (d.key.prim == GX_TRIANGLESTRIP && (i & 1) != 0);
+    if (d.cull == GX_CULL_ALL || d.cull == (front ? GX_CULL_FRONT : GX_CULL_BACK)) {
+      return false;
+    }
+    t.meets(d, [&](size_t point, float far) {
+      if (far < out.far[point]) {
+        out.far[point] = far;
+        out.inner[point] = !front;
+      }
+    });
+    return false;
+  });
+}
+
+// How much more of the picture, as a share of it, shows a solid thing from inside on the camera's way from the last tick to
+// this one than in either tick, when the camera goes through the thing: some of it comes to the near plane on the way.
+// 0 when it goes through nothing. A thing that is at the lens in a tick counts too, by what is more: a guard's shoulder
+// touches it in one, and half way his whole inside is the picture (the opening, tick 17708). The places between are taken
+// straight, in view space: so near the camera its turn hardly bends them.
+float goes_inside() noexcept {
+  constexpr int Steps = 8;
+  const auto paired = [](const DrawRecord& d) {
+    return d.solid && d.match >= 0 && d.view >= 0 && d.identity && d.nearPlane > 0.f && d.posCount == 3 &&
+           sPrevDraws[d.match].posCount == 3;
+  };
+  const auto thing = [](const DrawRecord& d) { return d.item != 0 ? u64{d.item} : d.task | u64{1} << 63; };
+  const auto at = [](const DrawRecord& d, float t, std::vector<float>& out) {
+    const float* now = &sPositions[d.first];
+    const float* then = &sPrevPositions[sPrevDraws[d.match].first];
+    out.resize(size_t(3) * d.key.vtxCount);
+    for (size_t k = 0; k < out.size(); ++k) {
+      out[k] = then[k] + (now[k] - then[k]) * t;
+    }
+  };
+  std::vector<float> places;
+  // Whether some of a draw is nearer the eye than `within` at t.
+  const auto reaches = [&](const DrawRecord& d, float t, float within) {
+    at(d, t, places);
+    return any_triangle(d.key.prim, d.key.vtxCount, [&](u32 i, u32 j, u32 k) {
+      return eye_to_triangle(&places[size_t(3) * i], &places[size_t(3) * j], &places[size_t(3) * k]) < within;
+    });
+  };
+  // The things with a piece that comes to the near plane on the way.
+  absl::flat_hash_set<u64> through;
+  for (const auto& d : sDraws) {
+    if (!paired(d) || through.contains(thing(d))) {
+      continue;
+    }
+    const auto& p = sPrevDraws[d.match];
+    const float dx[3] = {d.centroid[0] - p.centroid[0], d.centroid[1] - p.centroid[1], d.centroid[2] - p.centroid[2]};
+    const float d2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+    const float s =
+        d2 > 0.f ? std::clamp(-(p.centroid[0] * dx[0] + p.centroid[1] * dx[1] + p.centroid[2] * dx[2]) / d2, 0.f, 1.f) : 0.f;
+    const float nearest = std::hypot(p.centroid[0] + s * dx[0], p.centroid[1] + s * dx[1], p.centroid[2] + s * dx[2]);
+    if (nearest > std::max(d.radius, p.radius) + d.nearPlane) {
+      continue;
+    }
+    // Nothing of it goes further from its place half way than half the most a vertex moves.
+    const float* now = &sPositions[d.first];
+    const float* then = &sPrevPositions[p.first];
+    float most = 0.f;
+    for (u32 v = 0; v < d.key.vtxCount; ++v) {
+      most = std::max(most, std::hypot(now[v * 3] - then[v * 3], now[v * 3 + 1] - then[v * 3 + 1], now[v * 3 + 2] - then[v * 3 + 2]));
+    }
+    if (!reaches(d, 0.5f, d.nearPlane + 0.5f * most)) {
+      continue;
+    }
+    for (int step = 1; step < Steps; ++step) {
+      if (reaches(d, static_cast<float>(step) / Steps, d.nearPlane)) {
+        through.insert(thing(d));
+        break;
+      }
+    }
+  }
+  if (through.empty()) {
+    return 0.f;
+  }
+  float most = 0.f;
+  for (const u64 one : through) {
+    const auto inside = [&](float t) {
+      LensNearest nearest;
+      nearest.far.fill(std::numeric_limits<float>::infinity());
+      for (const auto& d : sDraws) {
+        if (paired(d) && thing(d) == one) {
+          at(d, t, places);
+          lens_nearest(d, places.data(), nearest);
+        }
+      }
+      return static_cast<float>(std::count(nearest.inner.begin(), nearest.inner.end(), true)) /
+             static_cast<float>(nearest.inner.size());
+    };
+    const float ticks = std::max(inside(0.f), inside(1.f));
+    for (const float t : {0.25f, 0.5f, 0.75f}) {
+      most = std::max(most, inside(t) - ticks);
+    }
+  }
+  return most;
+}
+
 // Pairs this tick's records with the previous tick's, once, when the tick closes.
 void match() noexcept {
   const auto moves = camera_moves();
+  sItemsOn = sTunables.items != 0.f && sItemTick && sPrevItemTick && *sItemTick == *sPrevItemTick + 1;
   u32 carried = 0;
   // How far a previous record is from this one to pair: as drawn, or with the camera's move
   // taken out (where the previous one would be now had it stood still in the world), when both
@@ -4969,6 +7032,24 @@ void match() noexcept {
     }
     return as;
   };
+  // Whether a pair is the same thing having moved: as drawn, or, while the camera is kept apart
+  // (it may have turned right round between the two ticks), with its move taken out. So is one of an item with the
+  // item's own: the glow before Enrique in Justice Shield is two pieces drawn by their matrices, the camera drew back
+  // 20 in a tick from 10 before it (the late game's moves with 0,1,4,5, tick 27565), and they waited at the tick's
+  // place, where he himself was half way, and he hid them.
+  const auto near_enough = [&moves](const Record& prev, const Record& cur) noexcept {
+    if (close_enough(prev, cur)) {
+      return true;
+    }
+    const bool sameThing = sTunables.itemCamera != 0.f && items_own(prev) && items_own(cur) && items_agree(prev, cur);
+    if ((!sameThing && (!sCameraApart || cur.key.posDesc == GX_DIRECT)) || cur.view < 0 || prev.view != cur.view ||
+        static_cast<size_t>(cur.view) >= moves.size() || !moves[cur.view]) {
+      return false;
+    }
+    Record carriedOver = prev;
+    carriedOver.m.pos[std::min<u32>(prev.key.currentPnMtx, MaxPnMtx - 1)] = compose(*moves[cur.view], main_matrix(prev));
+    return close_enough(carriedOver, cur);
+  };
   IndexGroups<Key> byKey;
   byKey.build(static_cast<u32>(sPrevious.size()), [](u32 i) { return sPrevious[i].key; });
   std::vector<bool> used(sPrevious.size(), false);
@@ -4977,6 +7058,59 @@ void match() noexcept {
   for (auto& r : sCurrent) {
     r.match = -1;
   }
+  // First the records of one item, with the same record (key and textures, then key alone) of
+  // the same part of the item it was in the previous tick, in order, whatever moved near them.
+  u32 recordsInItem = 0;
+  u32 recordsByItem = 0;
+  if (sItemsOn) {
+    struct Place {
+      u32 item;
+      u64 part;
+      u64 textures;
+      Key key;
+      bool operator==(const Place& rhs) const = default;
+    };
+    const auto place_hash = [](const Place& p) { return absl::HashOf(p.item, p.part, p.textures, p.key); };
+    for (const bool textures : {true, false}) {
+      absl::flat_hash_map<Place, std::vector<u32>, decltype(place_hash)> before(0, place_hash);
+      for (u32 j = 0; j < sPrevious.size(); ++j) {
+        const auto& p = sPrevious[j];
+        if (!used[j] && p.item != 0 && p.item != SharedItem) {
+          before[Place{p.item, p.part, textures ? p.textures : 0, p.key}].push_back(j);
+        }
+      }
+      absl::flat_hash_map<Place, u32, decltype(place_hash)> next(0, place_hash);
+      for (auto& r : sCurrent) {
+        if (r.item == 0 || r.item == SharedItem) {
+          continue;
+        }
+        recordsInItem += textures;
+        const u32 was = previous_item(r.item);
+        if (r.match >= 0 || was == 0) {
+          continue;
+        }
+        const Place place{was, r.part, textures ? r.textures : 0, r.key};
+        const auto it = before.find(place);
+        if (it == before.end()) {
+          continue;
+        }
+        u32& at = next[place];
+        if (at >= it->second.size()) {
+          continue;
+        }
+        const u32 j = it->second[at++];
+        if (!near_enough(sPrevious[j], r)) {
+          continue;
+        }
+        used[j] = true;
+        r.match = static_cast<s32>(j);
+        ++matched;
+        ++recordsByItem;
+      }
+    }
+  }
+  sStats.recordsInItem = recordsInItem;
+  sStats.recordsByItem = recordsByItem;
   // The nearest pairs first, over all the records: each record in draw order taking the nearest
   // left let a record new this tick, drawn before the one that moved into its place, take that
   // one's previous record, which then paired with a neighbour (the boot intro's cloud field: a
@@ -4992,6 +7126,9 @@ void match() noexcept {
     std::vector<Offer> anyOffers;
     for (u32 i = 0; i < sCurrent.size(); ++i) {
       const auto& r = sCurrent[i];
+      if (r.match >= 0) {
+        continue;
+      }
       const auto group = byKey.find(r.key);
       if (group.empty() || group.size() > static_cast<size_t>(sTunables.nearestMax)) {
         continue;
@@ -4999,6 +7136,9 @@ void match() noexcept {
       Offers same;
       Offers any;
       for (const u32 idx : group) {
+        if (used[idx] || !items_agree(sPrevious[idx], r)) {
+          continue;
+        }
         const Offer offer{pair_distance2(sPrevious[idx], r), look_distance(sPrevious[idx].look, r.look), i, idx,
                           sPrevious[idx].textures != r.textures};
         if (sPrevious[idx].textures == r.textures) {
@@ -5018,7 +7158,7 @@ void match() noexcept {
     for (auto* offers : {&sameOffers, &anyOffers}) {
       std::stable_sort(offers->begin(), offers->end(), [](const Offer& a, const Offer& b) { return Offers{}.before(a, b); });
       for (const auto& o : *offers) {
-        if (sCurrent[o.cur].match < 0 && !used[o.prev] && close_enough(sPrevious[o.prev], sCurrent[o.cur])) {
+        if (sCurrent[o.cur].match < 0 && !used[o.prev] && near_enough(sPrevious[o.prev], sCurrent[o.cur])) {
           used[o.prev] = true;
           sCurrent[o.cur].match = static_cast<s32>(o.prev);
           ++matched;
@@ -5048,7 +7188,7 @@ void match() noexcept {
       while (next < candidates.size() && used[candidates[next]]) {
         ++next;
       }
-      if (next < candidates.size()) {
+      if (next < candidates.size() && items_agree(sPrevious[candidates[next]], r)) {
         best = static_cast<s32>(candidates[next]);
       }
     } else {
@@ -5058,7 +7198,7 @@ void match() noexcept {
       // whose fog was another, and every strip drawn under it was fogged black half way.
       Offer bestOffer{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), 0, 0, true};
       for (const u32 idx : candidates) {
-        if (used[idx] || (pass == 0 && sPrevious[idx].textures != r.textures)) {
+        if (used[idx] || !items_agree(sPrevious[idx], r) || (pass == 0 && sPrevious[idx].textures != r.textures)) {
           continue;
         }
         const Offer offer{pair_distance2(sPrevious[idx], r), look_distance(sPrevious[idx].look, r.look), 0, idx,
@@ -5073,15 +7213,15 @@ void match() noexcept {
       continue;
     }
     used[best] = true;
-    if (!close_enough(sPrevious[best], r)) {
+    if (!near_enough(sPrevious[best], r)) {
       ++rejected;
       continue;
     }
     r.match = best;
     ++matched;
   }
-  settle_by_place(byKey, pair_distance2, moves);
-  match_named_records();
+  settle_by_place(byKey, pair_distance2, near_enough, moves);
+  match_named_records(near_enough);
   sTurns.resize(sCurrent.size());
   for (size_t i = 0; i < sCurrent.size(); ++i) {
     const auto& r = sCurrent[i];
@@ -5213,8 +7353,10 @@ void match() noexcept {
     }
   }
   match_draws(matched, rejected, moves);
+  drop_shared_partners();
   prepare_views();
   prepare_world();
+  prepare_poses();
   settle_seams();
   sStats.views = static_cast<u32>(sViews.size());
   sStats.tasks = static_cast<u32>(sTaskDraws.size());
@@ -5232,8 +7374,68 @@ void match() noexcept {
         turns[v] = std::acos(std::clamp((g[0] + g[5] + g[10] - 1.f) * 0.5f, -1.f, 1.f)) * 57.29578f;
         const float before = v < sPrevTurns.size() ? sPrevTurns[v] : 0.f;
         gone[v] = std::sqrt(g[3] * g[3] + g[7] * g[7] + g[11] * g[11]);
-        sCut = sCut || camera_cut(turns[v], before, gone[v], v < sPrevMoves.size() ? sPrevMoves[v] : 0.f,
-                                   [&] { return opening(moves) > sTunables.cutOpen; });
+        // A camera kept apart is no cut to its picture, whatever the tick's did.
+        sCut = sCut || (!sCameraApart &&
+                        camera_cut(turns[v], before, gone[v], v < sPrevMoves.size() ? sPrevMoves[v] : 0.f,
+                                   [&] { return opening(moves) > sTunables.cutOpen; }));
+      }
+    }
+    bool newShot = sCut;
+    if (sTunables.cutNew != 0.f || sTunables.cutNewJump != 0.f || sTunables.cutLog != 0.f) {
+      bool jumps = false;
+      std::string steps;
+      for (size_t v = 0; v < moves.size(); ++v) {
+        if (moves[v]) {
+          jumps = jumps || camera_jumps(turns[v], gone[v]);
+          if (sTunables.cutLog != 0.f) {
+            steps +=
+                fmt::format("; view {} turned {:.2f}, went {:.2f} (last {:.2f}, {:.2f})", v, turns[v], gone[v],
+                            v < sPrevTurns.size() ? sPrevTurns[v] : 0.f, v < sPrevMoves.size() ? sPrevMoves[v] : 0.f);
+          }
+        }
+      }
+      const bool was = sCut;
+      const float share = jumps || sTunables.cutNewJump != 0.f || sTunables.cutLog != 0.f ? new_share() : 0.f;
+      sCut = sCut || (!sCameraApart && sTunables.cutNew != 0.f && jumps && share > sTunables.cutNew);
+      if (!sCut && !sCameraApart && jumps && (sTunables.cutNewPlace != 0.f || sTunables.cutLog != 0.f) &&
+          share > (sTunables.cutNewPlace != 0.f ? sTunables.cutNewPlace : 0.05f) && !any_stood_still(moves)) {
+        sCut = sTunables.cutNewPlace != 0.f;
+        if (sTunables.cutLog != 0.f) {
+          Log.info("cut: {:.3f} new, and nothing that goes on stood still", share);
+        }
+      }
+      newShot = sCut;
+      if (!sCameraApart && (sTunables.cutNewJump != 0.f || sTunables.cutLog != 0.f)) {
+        const BodySteps far = body_steps(moves);
+        if (!sCut && put_elsewhere(far, share, jumps, sNewShot)) {
+          sCut = true;
+          newShot = put_elsewhere(far, share, jumps, false);
+        }
+        if (sTunables.cutLog != 0.f && far.sizes > 0.5f && far.units > sTunables.cutNewJumpFar) {
+          // Whatever the camera did.
+          Log.info("body: item {} went {:.2f} of its size, {:.1f} units; {:.3f} new{}{}", far.item, far.sizes,
+                   far.units, share, sNewShot ? ", after a cut" : "",
+                   was    ? "; in a cut"
+                   : sCut ? "; CUT"
+                          : "");
+        }
+        if (sTunables.cutLog != 0.f && jumps && share > 0.05f) {
+          Log.info("cut: {:.3f} new, {:.3f} gone; of {} bodies item {} went furthest, {:.2f} of its size, {:.1f} units",
+                   share, gone_share(), far.bodies, far.item, far.sizes, far.units);
+        }
+      }
+      if (sTunables.cutLog != 0.f) {
+        Log.info("cut: {:.3f} new, {} of {} too far{}{}{}{}", share, rejected, paired, jumps ? ", camera jumps" : "", steps,
+                 was ? "; CUT" : "", sCut && !was ? "; CUT by its items" : "");
+      }
+    }
+    sNewShot = newShot;
+    if ((sTunables.cutInside != 0.f || sTunables.cutLog != 0.f) && !sCut && !sCameraApart) {
+      const float more = goes_inside();
+      sCut = sTunables.cutInside != 0.f && more > sTunables.cutInside;
+      if (sTunables.cutLog != 0.f && more > 0.f) {
+        Log.info("cut: the camera goes through a thing whose inside shows in {:.3f} more of the picture on the way{}", more,
+                 sCut ? "; CUT" : "");
       }
     }
     sPrevTurns = std::move(turns);
@@ -5249,10 +7451,19 @@ void match() noexcept {
                               std::sqrt(g[3] * g[3] + g[7] * g[7] + g[11] * g[11]));
       }
     }
+    if (sItemsOn) {
+      Log.info("  items: {} position draws in one, {} paired by it, {} of its pairs too far; {} matrix sets of one, {} "
+               "paired by it",
+               sStats.drawsInItem, sStats.drawsByItem, sStats.drawsItemFar, sStats.recordsInItem, sStats.recordsByItem);
+    }
     Log.info("tick: {} position draws, {} paired ({} still in the world), {} too far; {} matrix sets; {} paired in "
              "all, {} too far{};{}",
              sDraws.size(), sStats.drawsMatched, sStats.drawsWorldStill, sStats.drawsRejected, sCurrent.size(), matched,
              rejected, sCut ? "; CUT" : "", camera);
+  }
+  if (sTunables.debug != 0.f && !sPoseDraws.empty()) {
+    Log.info("  poses: {} items, {} draws kept; {} of the tick's draws and matrix sets go through one", sItemPoses.size(),
+             sPoseDraws.size(), sStats.posedDraws);
   }
   sStats.records = static_cast<u32>(sCurrent.size());
   sStats.matched = matched - (sStats.drawsMatched - sStillPaired);
@@ -5347,7 +7558,9 @@ void decode(const std::vector<u8>& bytes) noexcept {
   size_t offset = 0;
   sView = -1;
   sTask = 0;
+  sFacing = {};
   sName = 0;
+  sPosing = false;
   sFreedNext = 0;
   sStitched.clear();
   for (const auto& mark : sMarks) {
@@ -5477,6 +7690,111 @@ void on_task(u64 task) noexcept {
   }
 }
 
+void on_item(u32 item, const float* matrix) noexcept {
+  if (!sRecording) {
+    return;
+  }
+  sItem = item;
+  sPart = 0;
+  sPartOrder = 0;
+  if (sPosing && item != 0 && !sItemPoses.empty() && sItemPoses.back().item == 0) {
+    sItemPoses.back().item = item;
+    sPosedItems.insert(item);
+  }
+  if (matrix != nullptr) {
+    if (sItemMatrices.size() <= item) {
+      sItemMatrices.resize(item + 1);
+    }
+    sItemMatrices[item] = from_flat(matrix);
+  }
+}
+
+void on_part(u64 part, u32 order) noexcept {
+  if (sRecording) {
+    sPart = part;
+    sPartOrder = order;
+  }
+}
+
+void on_pose(u8 what) noexcept {
+  switch (what) {
+  case AURORA_REPLAY_POSE_BEGIN:
+    sPosing = true;
+    if (sRecording) {
+      sItemPoses.emplace_back(); // its item comes next (on_item)
+    }
+    break;
+  case AURORA_REPLAY_POSE_LIST:
+    sPoseKept = std::make_unique<GXState>(g_gxState);
+    break;
+  case AURORA_REPLAY_POSE_LIST_END:
+    if (sPoseKept != nullptr) {
+      g_gxState = *sPoseKept;
+      sPoseKept.reset();
+    }
+    break;
+  default:
+    sPosing = false;
+    break;
+  }
+}
+
+void on_pose_with(u32 item) noexcept {
+  if (!sRecording) {
+    return;
+  }
+  if (sPosing) {
+    if (!sItemPoses.empty()) {
+      sItemPoses.back().with = item;
+    }
+  } else if (sItem != 0 && item != 0) {
+    sCarriedBy[sItem] = item;
+  }
+}
+
+void on_facing(u8 facing, const float* pivot) noexcept {
+  if (!sRecording && !sReplaying) {
+    return;
+  }
+  sFacing = {facing, {pivot[0], pivot[1], pivot[2]}};
+  if (sReplaying && sPlacing) {
+    g_gxState.dirty |= DirtyUniform;
+  }
+}
+
+void list_begin(const void* list) noexcept {
+  sRecordedList = sCapturing ? list : nullptr;
+  if (sRecordedList != nullptr) {
+    sListParts.erase(list);
+  }
+}
+
+bool list_call(const void* list, u32 size) noexcept {
+  if (!sCapturing || fifo::in_display_list()) {
+    return false;
+  }
+  const auto it = sListParts.find(list);
+  if (it == sListParts.end()) {
+    return false;
+  }
+  const auto* bytes = static_cast<const u8*>(list);
+  u32 sent = 0;
+  for (const auto& part : it->second) {
+    const u32 at = std::min(part.at, size);
+    if (at > sent) {
+      fifo::write_data(bytes + sent, at - sent);
+      sent = at;
+    }
+    if (part.turns) {
+      aurora_replay_facing(static_cast<AuroraReplayFacing>(part.facing.how), part.facing.pivot.data());
+    } else {
+      aurora_replay_part(part.part, part.order);
+    }
+  }
+  fifo::write_data(bytes + sent, size - sent);
+  return true;
+}
+
 void on_name(u64 name, u32 part) noexcept {
   if (!sRecording) {
     return;
@@ -5488,7 +7806,8 @@ void on_name(u64 name, u32 part) noexcept {
   }
   sName = name;
   sNameAnyDepth = (part & AURORA_REPLAY_PART_ANY_DEPTH) != 0;
-  sNamePart = (part & ~AURORA_REPLAY_PART_ANY_DEPTH) << PartShift;
+  sNameSlides = (part & AURORA_REPLAY_PART_SLIDES) != 0;
+  sNamePart = (part & ~(AURORA_REPLAY_PART_ANY_DEPTH | AURORA_REPLAY_PART_SLIDES)) << PartShift;
 }
 
 namespace {
@@ -5531,7 +7850,8 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
     }
     return array.data;
   }
-  if (!sReplaying || sCut || sTunables.blend == 0.f || sTunables.uvs == 0.f || sMotion == 1.f) {
+  const float t = motion_of(task_pose(sTask));
+  if (!sReplaying || sCut || sTunables.blend == 0.f || sTunables.uvs == 0.f || t == 1.f || still()) {
     return live;
   }
   auto& m = array_memo(array.data);
@@ -5613,7 +7933,7 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
       const u32 at = e * stride + c * compSize;
       const float va = read_array_comp(a + at, type, frac, compSize, array.le);
       const float vb = read_array_comp(b + at, type, frac, compSize, array.le);
-      const float value = va + short_way(vb - va) * sMotion;
+      const float value = va + short_way(vb - va) * t;
       std::memcpy(sArrayScratch.data() + e * outStride + c * 4, &value, 4);
     }
   }
@@ -5681,7 +8001,190 @@ void note_draw_textures() noexcept {
 
 bool crossfade_enabled() noexcept { return sEnabled && sTunables.crossfade != 0.f; }
 
+// Whether a small draw of the matrix in force is flat and stands square to the camera's direction
+// or to the line to its eye (facecheck=1): within about a degree.
+static bool faces_camera(const float* positions, u16 count) noexcept {
+  if (count < 3 || count > 8) {
+    return false;
+  }
+  const auto& m = g_gxState.pnMtx[std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1)].pos;
+  std::array<std::array<float, 3>, 8> at;
+  std::array<float, 3> mid{};
+  for (u32 v = 0; v < count; ++v) {
+    transform_point(m, positions + v * 3, at[v].data());
+    for (u32 c = 0; c < 3; ++c) {
+      mid[c] += at[v][c] / static_cast<float>(count);
+    }
+  }
+  std::array<float, 3> n{};
+  float area = 0.f;
+  for (u32 v = 2; v < count; ++v) {
+    float a[3];
+    float b[3];
+    for (u32 c = 0; c < 3; ++c) {
+      a[c] = at[v - 1][c] - at[0][c];
+      b[c] = at[v][c] - at[0][c];
+    }
+    const std::array<float, 3> x{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    const float size = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+    if (size > area) {
+      area = size;
+      n = x;
+    }
+  }
+  const float far = std::sqrt(mid[0] * mid[0] + mid[1] * mid[1] + mid[2] * mid[2]);
+  if (area <= 0.f || far <= 0.f) {
+    return false;
+  }
+  for (auto& v : n) {
+    v /= area;
+  }
+  const float edge = std::sqrt(area);
+  for (u32 v = 0; v < count; ++v) {
+    const float off = n[0] * (at[v][0] - at[0][0]) + n[1] * (at[v][1] - at[0][1]) + n[2] * (at[v][2] - at[0][2]);
+    if (std::abs(off) > 0.01f * edge) {
+      return false;
+    }
+  }
+  return std::abs(n[2]) > 0.99985f || std::abs(n[0] * mid[0] + n[1] * mid[1] + n[2] * mid[2]) > 0.99985f * far;
+}
+
+// A draw's vertex colours under aurora_replay_recolor_task: `bytes` (the draw's own, or
+// sVertexScratch where the blend already wrote it) with them changed, in sVertexScratch.
+static const u8* recolored(const DrawRecord& cur, const AuroraReplayRecolor& recolor, u16 vtxCount, u32 vtxSize,
+                           const u8* bytes) noexcept {
+  // A Ninja model's vertex colours can go as texture coordinates: TEX0 by index, then blue and green in
+  // TEX1 and red and alpha in TEX2, each 0 to 255 in a direct pair of s16 with 8 fraction bits. (Every
+  // writer of the engine that sends TEX2 sends a colour there.)
+  const auto& desc = g_gxState.vtxDesc;
+  const bool carried = cur.clrCount == 0 && cur.uvCount == 2 && desc[GX_VA_TEX0] == GX_INDEX16 &&
+                       desc[GX_VA_TEX1] == GX_DIRECT && desc[GX_VA_TEX2] == GX_DIRECT && cur.uvType[0] == GX_S16 &&
+                       cur.uvType[1] == GX_S16 && cur.uvFrac[0] == 8 && cur.uvFrac[1] == 8 && cur.uvComps[0] == 2 &&
+                       cur.uvComps[1] == 2;
+  if (cur.clrCount == 0 && !carried) {
+    return bytes;
+  }
+  if (bytes != sVertexScratch.data()) {
+    sVertexScratch.assign(bytes, bytes + static_cast<size_t>(vtxCount) * vtxSize);
+  }
+  for (u32 v = 0; carried && v < vtxCount; ++v) {
+    u8* const p = sVertexScratch.data() + v * vtxSize;
+    u8* const at[4] = {p + cur.uvOffset[1], p + cur.uvOffset[0] + 2, p + cur.uvOffset[0], p + cur.uvOffset[1] + 2};
+    for (int i = 0; i < 4; ++i) {
+      const float was = static_cast<float>(at[i][0] << 8 | at[i][1]);
+      const long now = std::lround(std::clamp(was * recolor.scale[i] + recolor.offset[i] * 255.f, 0.f, 255.f));
+      at[i][0] = 0;
+      at[i][1] = static_cast<u8>(now);
+    }
+  }
+  for (u32 k = 0; k < cur.clrCount; ++k) {
+    for (u32 v = 0; v < vtxCount; ++v) {
+      u8* const p = sVertexScratch.data() + v * vtxSize + cur.clrOffset[k];
+      int c[4];
+      int max[4];
+      read_color(p, cur.clrType[k], c, max);
+      for (int i = 0; i < 4; ++i) {
+        const float top = static_cast<float>(max[i]);
+        c[i] = static_cast<int>(
+            std::lround(std::clamp(static_cast<float>(c[i]) * recolor.scale[i] + recolor.offset[i] * top, 0.f, top)));
+      }
+      write_color(p, cur.clrType[k], c);
+    }
+  }
+  ++sStats.drawsRecolored;
+  return sVertexScratch.data();
+}
+
+static const u8* blended_vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* data) noexcept;
+
 const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* data) noexcept {
+  const u32 index = sDrawIndex;
+  const u8* const bytes = blended_vertices(prim, fmt, vtxCount, vtxSize, data);
+  // Counted, so it has a record; the second drawing of a crossfade keeps the tick's colours.
+  if (!sReplaying || sRecolors.empty() || sDrawIndex == index || index >= sDraws.size()) {
+    return bytes;
+  }
+  const auto found = sRecolors.find(sTask);
+  const DrawRecord& cur = sDraws[index];
+  if (found == sRecolors.end() || cur.key.fmt != static_cast<u32>(fmt) || cur.key.vtxCount != vtxCount ||
+      cur.key.vtxSize != vtxSize) {
+    return bytes;
+  }
+  return recolored(cur, found->second, vtxCount, vtxSize, bytes);
+}
+
+bool posing() noexcept { return sPosing; }
+
+void pose_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* data) noexcept {
+  if (!sRecording || sItemPoses.empty()) {
+    return; // a replay has it from the first decode
+  }
+  ItemPose& pose = sItemPoses.back();
+  if (sItem == 0 || sItem != pose.item) {
+    return;
+  }
+  if (pose.view < 0) {
+    pose.view = draw_view();
+  }
+  PoseDraw draw{
+      .fmt = static_cast<u32>(fmt),
+      .prim = static_cast<u32>(prim),
+      .vtxCount = vtxCount,
+      .vtxSize = vtxSize,
+      .pose = static_cast<u32>(sItemPoses.size() - 1),
+  };
+  const auto& state = g_gxState;
+  const auto& m = state.pnMtx[std::min<u32>(state.currentPnMtx, MaxPnMtx - 1)].pos;
+  DrawRecord layout;
+  u32 uvOffset;
+  if (vtxCount != 0 && vtxSize != 0 && std::memcmp(&m, IdentityMatrix, sizeof(IdentityMatrix)) == 0 &&
+      position_layout(fmt, layout, uvOffset)) {
+    draw.placed = true;
+    draw.first = static_cast<u32>(sPosePositions.size());
+    const u8 size = layout.posType == GX_F32 ? 4 : layout.posType >= GX_U16 ? 2 : 1;
+    sPosePositions.resize(draw.first + size_t(3) * vtxCount);
+    float* out = sPosePositions.data() + draw.first;
+    for (u32 v = 0; v < vtxCount; ++v) {
+      const u8* p = data + v * vtxSize + layout.posOffset;
+      for (u32 c = 0; c < 3; ++c) {
+        *out++ = c < layout.posCount ? read_comp(p + c * size, layout.posType, layout.posFrac) : 0.f;
+      }
+    }
+  } else {
+    draw.matrices = static_cast<u32>(sPoseMatrices.size());
+    auto& kept = sPoseMatrices.emplace_back();
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      kept.pos[i] = state.pnMtx[i].pos;
+      kept.nrm[i] = state.pnMtx[i].nrm;
+    }
+  }
+  sPosesByPlace[PlaceInItem{sItem, sPartOrder, sPart}].push_back(static_cast<u32>(sPoseDraws.size()));
+  sPoseDraws.push_back(draw);
+}
+
+// The pose of a draw the first decode has come to: the draw made at the same place of the item
+// while it was posed, when it is of the same shape.
+static s32 take_pose(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize) noexcept {
+  if (sItem == 0 || !sPosedItems.contains(sItem)) {
+    return -1;
+  }
+  const PlaceInItem place{sItem, sPartOrder, sPart};
+  const auto found = sPosesByPlace.find(place);
+  if (found == sPosesByPlace.end()) {
+    return -1;
+  }
+  const u32 at = sPosesTaken[place]++;
+  if (at >= found->second.size()) {
+    return -1;
+  }
+  const PoseDraw& pose = sPoseDraws[found->second[at]];
+  return pose.fmt == static_cast<u32>(fmt) && pose.prim == static_cast<u32>(prim) && pose.vtxCount == vtxCount &&
+                 pose.vtxSize == vtxSize
+             ? static_cast<s32>(found->second[at])
+             : -1;
+}
+
+static const u8* blended_vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* data) noexcept {
   sCrossPending = false;
   sTexturesPending = false;
   if (!sRecording && !sReplaying) {
@@ -5689,6 +8192,7 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
   }
   ++sPrimIndex;
   if (sRecording) {
+    sDrawPose = take_pose(prim, fmt, vtxCount, vtxSize);
     if (sTask != 0) {
       ++sTaskDraws[sTask];
       ++sTickDrawsInTask;
@@ -5751,6 +8255,16 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
     probe.radius = std::sqrt(r2);
     probe.stages = static_cast<u8>(g_gxState.numTevStages);
     probe.additive = g_gxState.blendMode == GX_BM_BLEND && g_gxState.blendFacDst == GX_BL_ONE;
+    probe.solid = g_gxState.depthUpdate;
+    probe.sheer = g_gxState.blendMode == GX_BM_BLEND && g_gxState.blendFacDst != GX_BL_ONE && !probe.solid;
+    probe.cull = static_cast<u8>(g_gxState.cullMode);
+    if (g_gxState.projType == GX_PERSPECTIVE) {
+      // A point z before the eye is cut where its depth is under -w: a*-z + b < -z.
+      const auto& row = g_gxState.proj.m2;
+      probe.nearPlane = -row[3] / (1.f - row[2]);
+      probe.slope[0] = 1.f / g_gxState.proj.m0[0];
+      probe.slope[1] = 1.f / g_gxState.proj.m1[1];
+    }
     probe.raw = static_cast<u32>(sRaw.size());
     {
       u64 h = 0xCBF29CE484222325ull;
@@ -5765,19 +8279,31 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
       probe.clrHash = h;
     }
     probe.view = draw_view();
+    probe.item = sItem;
+    probe.task = sTask;
+    probe.part = sPart;
+    probe.order = sPartOrder;
+    probe.place = sPrimIndex;
     {
       const auto& m = g_gxState.pnMtx[std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1)].pos;
-      static const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
-      probe.identity = std::memcmp(&m, identity, sizeof(identity)) == 0;
+      probe.identity = std::memcmp(&m, IdentityMatrix, sizeof(IdentityMatrix)) == 0;
+    }
+    if (sDrawPose >= 0 && sPoseDraws[sDrawPose].placed) {
+      probe.pose = sDrawPose;
     }
     sRaw.insert(sRaw.end(), data, data + static_cast<size_t>(vtxCount) * vtxSize);
+    if (sTunables.faceCheck != 0.f && sFacing.how == AURORA_REPLAY_FACING_NONE && probe.view >= 0 &&
+        faces_camera(&sPositions[probe.first], vtxCount)) {
+      ++sTaskUnmarked[sTask];
+    }
     if (sName != 0) {
       // Only what is laid over the picture, or what the game says to name all the same (lightning writes depth).
       // A solid thing's piece pairs as before, but keeps its number.
       const u32 part = sNamePart++;
       if (!g_gxState.depthUpdate || sNameAnyDepth) {
         probe.name = sName;
-        probe.part = part;
+        probe.namePart = part;
+        probe.slides = sNameSlides;
       }
     }
     sDraws.push_back(probe);
@@ -5787,25 +8313,54 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
   // Replay: the same stream from the same state, so the same draw at the same index. At
   // motion and looks 1 the draw is the tick's own (exactly: a blend there would add
   // rounding), and so is whichever of the two is at 1.
-  if (sCut || sTunables.blend == 0.f || sTunables.vertices == 0.f || (sMotion == 1.f && sLooks == 1.f) ||
+  BodyPose* const body = task_pose(sTask);
+  const float t = motion_of(body);
+  if (sCut || sTunables.blend == 0.f || sTunables.vertices == 0.f || (t == 1.f && sLooks == 1.f) || still() ||
       index >= sDraws.size()) {
     return data;
   }
   const DrawRecord& cur = sDraws[index];
   if (cur.key.fmt != static_cast<u32>(fmt) || cur.key.prim != static_cast<u32>(prim) ||
-      cur.key.vtxCount != vtxCount || cur.key.vtxSize != vtxSize || cur.match < 0) {
+      cur.key.vtxCount != vtxCount || cur.key.vtxSize != vtxSize ||
+      (cur.match < 0 && (cur.pose < 0 || body != nullptr))) {
     return data;
   }
-  const DrawRecord& prev = sPrevDraws[cur.match];
+  const bool paired = cur.match >= 0; // otherwise it has a pose it goes straight on from
+  const DrawRecord& prev = paired ? sPrevDraws[cur.match] : cur;
   sVertexScratch.assign(data, data + static_cast<size_t>(vtxCount) * vtxSize);
-  const float t = sMotion;
   const u8 size = cur.posType == GX_F32 ? 4 : cur.posType >= GX_U16 ? 2 : 1;
   // camera=1: a draw blended in world space reads its world positions, and each blended
   // position is put back under the tick's view (place() then puts the draw under the
   // picture's camera).
-  const bool world = cur.world && sCameraBlend;
-  const std::vector<float>& prevPositions = world ? sPrevWorldPositions : sPrevPositions;
-  const std::vector<float>& curPositions = world ? sWorldPositions : sPositions;
+  const bool world = cur.world && (body != nullptr ? sInWorld : sCameraBlend);
+  const float* curAt = (world ? sWorldPositions : sPositions).data() + cur.first;
+  const float* prevAt = paired ? (world ? sPrevWorldPositions : sPrevPositions).data() + prev.first : curAt;
+  // A posed body's draw blends with the body's move taken out (BodyPose), and not at all where
+  // that cannot be.
+  const bool still = body != nullptr && (!world || !body->carried);
+  BodyFit fit;
+  if (cur.rigid) {
+    fit.rigid = true;
+    std::copy_n(cur.axis, 3, fit.axis);
+    fit.angle = cur.angle;
+    std::copy_n(cur.pivot, 3, fit.pivot);
+    fit.slide = cur.slide;
+  }
+  if (body != nullptr && !still && t != 1.f) {
+    sCarriedScratch.resize(size_t(3) * vtxCount);
+    for (u32 v = 0; v < vtxCount; ++v) {
+      transform_point(body->carry, prevAt + v * 3, &sCarriedScratch[v * 3]);
+    }
+    prevAt = sCarriedScratch.data();
+    // A draw that blends straight (its seams parted, or it turned too little) does here too.
+    if (cur.rigid) {
+      const auto [found, isNew] = body->fits.try_emplace(index);
+      if (isNew) {
+        fit_rigid(found->second, prevAt, curAt, vtxCount);
+      }
+      fit = found->second;
+    }
+  }
   // The draw's layout and turn in locals: the writes go through bytes, which may be
   // anything, so read from the record they would be read again for every vertex.
   const u32 posCount = cur.posCount;
@@ -5833,20 +8388,53 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
       write_comp(p + c * size, posType, posFrac, value[c]);
     }
   };
-  if (t == 1.f || (cur.world && !sCameraBlend)) {
+  if (t == 1.f || (cur.world && !world) || still) {
     // Positions where the tick has them (only the looks are blended).
-  } else if (cur.rigid) {
+  } else if (cur.lens != LensClear && body == nullptr) {
+    // Held where one of the ticks has them.
+    if (cur.lens == LensThen && t < 1.f) {
+      for (u32 v = 0; v < vtxCount; ++v) {
+        put(sVertexScratch.data() + v * vtxSize + posOffset, prevAt + v * 3);
+      }
+    }
+  } else if (cur.pose >= 0) {
+    // Through where the pose put them half way (aurora_replay_pose): the curve through the
+    // three places, and on ahead of the tick straight on from the last half of it. The pose
+    // stands where the item does in this tick, as a carried body's draws all do; otherwise it
+    // goes to where the item is half way.
+    const PoseDraw& pose = sPoseDraws[cur.pose];
+    const ItemPose& item = sItemPoses[pose.pose];
+    Affine move = world ? sRelInverses[cur.view] : from_flat(IdentityMatrix);
+    if (body == nullptr) {
+      move = world ? compose(*item.world, move) : item.viewed;
+    }
+    const bool onward = t > 1.f || pose.onward;
+    const float wa = onward ? 0.f : (2.f * t - 1.f) * (t - 1.f);
+    const float wm = onward ? 2.f - 2.f * t : 4.f * t * (1.f - t);
+    const float wb = onward ? 2.f * t - 1.f : t * (2.f * t - 1.f);
+    u8* scratch = sVertexScratch.data();
+    for (u32 v = 0; v < vtxCount; ++v) {
+      const float* a = prevAt + v * 3;
+      const float* b = curAt + v * 3;
+      float m[3];
+      transform_point(move, &sPosePositions[pose.first + v * 3], m);
+      float value[3];
+      for (u32 c = 0; c < 3; ++c) {
+        value[c] = wa * a[c] + wm * m[c] + wb * b[c];
+      }
+      put(scratch + v * vtxSize + posOffset, value);
+    }
+    ++sStats.drawsPosed;
+  } else if (fit.rigid) {
     // Along the screw: each position turns by t of the angle about the axis through the
     // pivot and slides t of the way along it; what the rigid turn leaves unexplained (the
     // residual) is added in proportion, so t = 0 and t = 1 give the two ticks exactly, and
     // above 1 the turn carries on along the same arc.
-    const M3 full = axis_angle(cur.axis, cur.angle);
-    const M3 part = axis_angle(cur.axis, cur.angle * t);
-    const float pivot[3] = {cur.pivot[0], cur.pivot[1], cur.pivot[2]};
-    const float axis[3] = {cur.axis[0], cur.axis[1], cur.axis[2]};
-    const float slide = cur.slide;
-    const float* prevAt = &prevPositions[prev.first];
-    const float* curAt = &curPositions[cur.first];
+    const M3 full = axis_angle(fit.axis, fit.angle);
+    const M3 part = axis_angle(fit.axis, fit.angle * t);
+    const float pivot[3] = {fit.pivot[0], fit.pivot[1], fit.pivot[2]};
+    const float axis[3] = {fit.axis[0], fit.axis[1], fit.axis[2]};
+    const float slide = fit.slide;
     u8* scratch = sVertexScratch.data();
     for (u32 v = 0; v < vtxCount; ++v) {
       u8* p = scratch + v * vtxSize + posOffset;
@@ -5859,14 +8447,12 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
       apply(part, rel, partly);
       float value[3] = {};
       for (u32 c = 0; c < posCount; ++c) {
-        const float fit = turned[c] + pivot[c] + slide * axis[c];
-        value[c] = partly[c] + pivot[c] + t * slide * axis[c] + t * (b[c] - fit);
+        const float fitted = turned[c] + pivot[c] + slide * axis[c];
+        value[c] = partly[c] + pivot[c] + t * slide * axis[c] + t * (b[c] - fitted);
       }
       put(p, value);
     }
   } else {
-    const float* prevAt = &prevPositions[prev.first];
-    const float* curAt = &curPositions[cur.first];
     u8* scratch = sVertexScratch.data();
     for (u32 v = 0; v < vtxCount; ++v) {
       u8* p = scratch + v * vtxSize + posOffset;
@@ -5878,6 +8464,21 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
       }
       put(p, value);
     }
+  }
+  // A flat picture's depth is the order its pieces are laid in, not a place: this tick's, for all of them. A menu
+  // plate that changed layer had its depth blended (90.8 to 87.8) while the letters on it, new to the layer, were
+  // drawn at the new one, behind it: the title went blank for a picture ("Change Crew", crew-change, tick 2558).
+  if (sTunables.layers != 0.f && posCount == 3 && g_gxState.projType == GX_ORTHOGRAPHIC && cur.view < 0) {
+    const auto& m = g_gxState.pnMtx[std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1)].pos;
+    if (m.m0[2] == 0.f && m.m1[2] == 0.f) { // its third coordinate is depth alone
+      for (u32 v = 0; v < vtxCount; ++v) {
+        const size_t at = static_cast<size_t>(v) * vtxSize + posOffset + size_t(2) * size;
+        std::memcpy(sVertexScratch.data() + at, data + at, size);
+      }
+    }
+  }
+  if (!paired) {
+    return sVertexScratch.data(); // its colours and texture coordinates have nothing to blend with
   }
   // Vertex colours (the screen fade's quad), unless a channel jumps (a switch, not a fade).
   // They follow the looks: a fade is never extrapolated.
@@ -5950,17 +8551,27 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
 }
 
 void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept;
+void relight() noexcept;
 void place() noexcept;
 
 void before_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
   if (sRecording) {
-    if (sBuilds.empty() || sBuilds.back() != sPrimIndex) {
-      sBuilds.push_back(sPrimIndex);
-    }
     const Key key = current_key(prim, fmt, vtxCount);
     const u64 hash = state_hash(key);
-    if (const auto it = sCurrentByHash.find(hash); it != sCurrentByHash.end()) {
+    const auto it = sCurrentByHash.find(hash);
+    if (sBuilds.empty() || sBuilds.back() != sPrimIndex) {
+      sBuilds.push_back(sPrimIndex);
+      sBuildRecords.push_back(it != sCurrentByHash.end() ? it->second : static_cast<u32>(sCurrent.size()));
+    }
+    if (it != sCurrentByHash.end()) {
       auto& shared = sCurrent[it->second];
+      if (shared.item != sItem) {
+        shared.item = SharedItem;
+        shared.part = 0;
+        shared.pose = -1;
+      } else if (shared.part != sPart) {
+        shared.part = 0;
+      }
       if (shared.name != sName) {
         for (const u64 name : {shared.name, sName}) {
           if (name != 0) {
@@ -5973,8 +8584,13 @@ void before_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
       Record r{.key = key};
       r.state = state_hash(Key{});
       r.view = draw_view();
+      r.item = sItem;
+      r.part = sPart;
       r.name = sName;
-      r.part = sNamePart >> PartShift;
+      r.namePart = sNamePart >> PartShift;
+      if (sDrawPose >= 0 && !sPoseDraws[sDrawPose].placed) {
+        r.pose = sDrawPose;
+      }
       save_matrices(r.m);
       save_look(r.look);
       if (sTunables.debug != 0.f) {
@@ -6006,16 +8622,18 @@ void before_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
     return;
   }
   blend_uniform(prim, fmt, vtxCount);
+  relight();
   place();
 }
 
 // What blend_uniform wrote for one record in one picture. A record is a distinct state
 // (matrices, colours, fog, texture matrices) and many draws share one: in the opening about
 // 1,000 uniform builds a picture blend some 55 records. The blend depends only on the record,
-// its match and the picture (motion, looks, views), so the first build of a record in a
-// picture works it out and the others copy what it wrote.
+// its match and the picture (motion, looks, views), and the body its task is posed as, so the
+// first build of a record in a picture works it out and the others copy what it wrote.
 struct BlendMemo {
   u64 picture = 0; // sBlendPicture when written; 0 never
+  u64 body = 0;    // the posed task it was written for (BodyPose), 0 none
   bool matrices = false;
   bool proj = false;
   bool colors = false;
@@ -6078,7 +8696,9 @@ s32 uniform_record(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
 
 // A replay's blend of the uniform about to be built, from its record (uniform_record).
 void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
-  if (sCut || sTunables.blend == 0.f || (sMotion == 1.f && sLooks == 1.f)) {
+  const BodyPose* const body = task_pose(sTask);
+  const float t = motion_of(body);
+  if (sCut || sTunables.blend == 0.f || (t == 1.f && sLooks == 1.f) || still()) {
     return;
   }
   const s32 index = uniform_record(prim, fmt, vtxCount);
@@ -6092,7 +8712,8 @@ void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
     sBlendMemos.resize(sCurrent.size());
   }
   BlendMemo& memo = sBlendMemos[index];
-  if (memo.picture == sBlendPicture) {
+  const u64 bodyTask = body != nullptr ? sTask : 0;
+  if (memo.picture == sBlendPicture && memo.body == bodyTask) {
     swap_begin((memo.matrices ? SwapMatrices : 0) | (memo.proj ? SwapProj : 0) | (memo.colors ? SwapColors : 0) |
                (memo.fog ? SwapFog : 0) | (memo.texMatrices ? SwapTex : 0));
     if (memo.matrices) {
@@ -6125,36 +8746,78 @@ void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
   }
   memo = BlendMemo{};
   memo.picture = sBlendPicture;
+  memo.body = bodyTask;
   // Blend from where the draw was a tick ago (t = 0) to where it is now (t = 1), or carry
   // on ahead of it (t above 1). At 1 the state already holds the tick's own matrices.
-  const float t = sMotion;
   const float lt = sLooks;
   const auto& turns = sTurns[index];
+  // A record with a pose goes by it: from the previous tick's matrix to the pose's, and from
+  // there to this tick's.
+  const PoseMatrices* const pose = cur.pose >= 0 ? &sPoseMatrices[sPoseDraws[cur.pose].matrices] : nullptr;
+  const ItemPose* const posed = cur.pose >= 0 ? &sItemPoses[sPoseDraws[cur.pose].pose] : nullptr;
+  const auto through = [t](const Affine& a, const Affine& half, const Affine& b) {
+    return t < 0.5f ? blend_matrix(a, half, prepare_turn(a, half), 2.f * t)
+                    : blend_matrix(half, b, prepare_turn(half, b), 2.f * t - 1.f);
+  };
+  sStats.drawsPosed += pose != nullptr && t != 1.f;
   if (t != 1.f && cur.world) {
     // camera=1: blended in world space (where the record's turns were worked out) and put
     // back under the tick's view; place() then puts it under the picture's camera.
-    if (sCameraBlend) {
+    // A posed body's blend with its move taken out, or not at all (as in vertices()).
+    if (body != nullptr ? sInWorld && body->carried : sCameraBlend) {
       swap_begin(SwapMatrices);
       const auto& wa = sPrevWorldRecords[cur.match];
       const auto& wb = sWorldRecords[index];
       const Affine& view = sRelViews[cur.view];
       for (u32 i = 0; i < MaxPnMtx; ++i) {
+        if (body != nullptr) {
+          const Affine pos = compose(body->carry, wa.pos[i]);
+          const Affine nrm = compose(body->carry, wa.nrm[i], true);
+          if (pose != nullptr) {
+            const Affine& seen = sRelInverses[cur.view];
+            state.pnMtx[i].pos = compose(view, through(pos, compose(seen, pose->pos[i]), wb.pos[i]));
+            state.pnMtx[i].nrm = compose(view, through(nrm, compose(seen, pose->nrm[i], true), wb.nrm[i]), true);
+            continue;
+          }
+          state.pnMtx[i].pos = compose(view, blend_matrix(pos, wb.pos[i], prepare_turn(pos, wb.pos[i]), t));
+          state.pnMtx[i].nrm = compose(view, blend_matrix(nrm, wb.nrm[i], prepare_turn(nrm, wb.nrm[i]), t), true);
+          continue;
+        }
+        if (pose != nullptr) {
+          const Affine half = compose(*posed->world, sRelInverses[cur.view]);
+          state.pnMtx[i].pos = compose(view, through(wa.pos[i], compose(half, pose->pos[i]), wb.pos[i]));
+          state.pnMtx[i].nrm = compose(view, through(wa.nrm[i], compose(half, pose->nrm[i], true), wb.nrm[i]), true);
+          continue;
+        }
         state.pnMtx[i].pos = compose(view, blend_matrix(wa.pos[i], wb.pos[i], turns[i], t));
         state.pnMtx[i].nrm = compose(view, blend_matrix(wa.nrm[i], wb.nrm[i], turns[MaxPnMtx + i], t), true);
       }
       memo.matrices = true;
     }
-    swap_begin(SwapProj);
-    state.proj = lerp(prev.m.proj, cur.m.proj, t);
-    memo.proj = true;
+    if (sMotion != 1.f) { // a posed body's draws have a motion of their own; the lens does not
+      swap_begin(SwapProj);
+      state.proj = lerp(prev.m.proj, cur.m.proj, sMotion);
+      memo.proj = true;
+    }
+  } else if (t != 1.f && body != nullptr) {
+    if (sMotion != 1.f) { // a posed body's draws have a motion of their own; the lens does not
+      swap_begin(SwapProj);
+      state.proj = lerp(prev.m.proj, cur.m.proj, sMotion);
+      memo.proj = true;
+    }
   } else if (t != 1.f) {
     swap_begin(SwapMatrices | SwapProj);
     for (u32 i = 0; i < MaxPnMtx; ++i) {
+      if (pose != nullptr) {
+        state.pnMtx[i].pos = through(prev.m.pos[i], compose(posed->viewed, pose->pos[i]), cur.m.pos[i]);
+        state.pnMtx[i].nrm = through(prev.m.nrm[i], compose(posed->viewed, pose->nrm[i], true), cur.m.nrm[i]);
+        continue;
+      }
       state.pnMtx[i].pos = blend_matrix(prev.m.pos[i], cur.m.pos[i], turns[i], t);
       state.pnMtx[i].nrm = blend_matrix(prev.m.nrm[i], cur.m.nrm[i], turns[MaxPnMtx + i], t);
     }
     memo.matrices = true;
-    state.proj = lerp(prev.m.proj, cur.m.proj, t);
+    state.proj = lerp(prev.m.proj, cur.m.proj, sMotion);
     memo.proj = true;
   }
   if (sTunables.colors != 0.f) {
@@ -6239,9 +8902,7 @@ void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
 // Q = -p5; fog's a / (b - depth) stays the same function of D under a new
 // projection with a' = a Q'/Q and b' = P' + (Q'/Q)(b - P), and is K D (K = a/Q) when b = P, so
 // fog that starts d further out has c' = c + K d.
-void lens(GXState& state) noexcept {
-  swap_begin(SwapProj);
-  auto& proj = state.proj;
+void lens_projection(decltype(GXState::proj)& proj) noexcept {
   if (sZoom != 1.f) {
     proj.m0[0] *= sZoom;
     proj.m0[2] *= sZoom;
@@ -6259,6 +8920,14 @@ void lens(GXState& state) noexcept {
       proj.m2[3] = -far * n / (far - n);
     }
   }
+}
+
+void lens(GXState& state) noexcept {
+  swap_begin(SwapProj);
+  auto& proj = state.proj;
+  const float p4 = proj.m2[2];
+  const float p5 = proj.m2[3];
+  lens_projection(proj);
   const bool perspectiveFog = state.fog.type != GX_FOG_NONE && (state.fog.type & 0x08) == 0;
   const float q = -p5;
   if (perspectiveFog && q != 0.f) {
@@ -6270,6 +8939,162 @@ void lens(GXState& state) noexcept {
     state.fog.c += k * sReach;
   }
   ++sStats.drawsPlaced;
+}
+
+// The axes a flat picture turned toward `to` (a direction in the world) stands on, as the columns
+// of a rotation: across, up and toward, its up kept as near the world's as it can be. `across` is
+// used when it looks straight up or down.
+Affine faced_axes(const float* to, const float* across) noexcept {
+  float z[3] = {to[0], to[1], to[2]};
+  const float length = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
+  for (auto& v : z) {
+    v = length > 0.f ? v / length : 0.f;
+  }
+  float x[3] = {z[2], 0.f, -z[0]}; // the world's up (0 1 0) x z
+  float level = std::sqrt(x[0] * x[0] + x[2] * x[2]);
+  if (level < 1e-4f) {
+    const float along = across[0] * z[0] + across[1] * z[1] + across[2] * z[2];
+    for (int c = 0; c < 3; ++c) {
+      x[c] = across[c] - along * z[c];
+    }
+    level = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+  }
+  for (auto& v : x) {
+    v = level > 0.f ? v / level : 0.f;
+  }
+  const float y[3] = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]};
+  const float axes[12] = {x[0], y[0], z[0], 0.f, x[1], y[1], z[1], 0.f, x[2], y[2], z[2], 0.f};
+  return from_flat(axes);
+}
+
+// The change (old view space to the picture's) for a draw that was turned toward the tick's
+// camera (sFacing): its pivot goes where `delta` takes every draw, and it turns about it toward
+// the picture's camera as it was turned toward the tick's.
+Affine face(const Placement& p, const Affine& delta) noexcept {
+  float pivot[3];
+  transform_point(delta, sFacing.pivot.data(), pivot);
+  float turn[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+  Affine cameraInverse;
+  if (invert(p.camera, cameraInverse)) {
+    // Toward the camera, in the world, as the tick's camera (inverse: view to world) and the
+    // picture's have it: the view's z axis, or the line from the pivot to the eye (view space's
+    // origin).
+    const auto axes = [](const Affine& toWorld, const float* at) {
+      const auto f = flat(toWorld);
+      const float across[3] = {f[0], f[4], f[8]};
+      float to[3] = {f[2], f[6], f[10]};
+      if (sFacing.how == AURORA_REPLAY_FACING_EYE) {
+        const float back[3] = {-at[0], -at[1], -at[2]};
+        transform_direction(toWorld, back, to);
+      } else if (sFacing.how == AURORA_REPLAY_FACING_UPRIGHT) {
+        to[1] = 0.f;
+      }
+      return faced_axes(to, across);
+    };
+    const auto was = flat(axes(p.inverse, sFacing.pivot.data()));
+    const Affine now = axes(cameraInverse, pivot);
+    float back[12] = {was[0], was[4], was[8], 0.f, was[1], was[5], was[9], 0.f, was[2], was[6], was[10], 0.f};
+    const auto l = flat(compose(p.camera, compose(now, compose(from_flat(back), p.inverse, true), true), true));
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        turn[r * 3 + c] = l[r * 4 + c];
+      }
+    }
+  }
+  float out[12];
+  for (int r = 0; r < 3; ++r) {
+    float at = pivot[r];
+    for (int c = 0; c < 3; ++c) {
+      out[r * 4 + c] = turn[r * 3 + c];
+      at -= turn[r * 3 + c] * sFacing.pivot[c];
+    }
+    out[r * 4 + 3] = at;
+  }
+  ++sStats.drawsFaced;
+  return from_flat(out);
+}
+
+// aurora_replay_relight on the uniform about to be built, in the tick's own view space (place()
+// then takes the light through the change of camera).
+void relight() noexcept {
+  if (!sRelight) {
+    return;
+  }
+  auto& state = g_gxState;
+  const auto same = [](const Vec4<float>& a, const float* b, float within) {
+    return std::abs(a.m[0] - b[0]) < within && std::abs(a.m[1] - b[1]) < within && std::abs(a.m[2] - b[2]) < within;
+  };
+  // A GX colour is 8 bits a channel. The fog's can be worked out again within the tick and end a
+  // few steps from what an earlier draw had.
+  constexpr float LightWithin = 0.003f;
+  constexpr float FogWithin = 0.02f;
+  bool changed = false;
+  if (state.fog.type != GX_FOG_NONE && same(state.fog.color, sRelight->fogWas, FogWithin)) {
+    swap_begin(SwapFog);
+    std::copy_n(sRelight->fog, 3, state.fog.color.m);
+    changed = true;
+  }
+  const s32 v = draw_view();
+  if (state.projType == GX_PERSPECTIVE && v >= 0) {
+    swap_begin(SwapColors);
+    for (auto& channel : state.colorChannelState) {
+      for (int i = 0; i < 3; ++i) {
+        channel.ambColor.m[i] = std::min(channel.ambColor.m[i] * sRelight->ambient[i], 1.f);
+      }
+    }
+    if (same(state.lights[0].color, sRelight->lightWas, LightWithin) && static_cast<size_t>(v) < sRelViews.size()) {
+      swap_begin(SwapLights);
+      auto& light = state.lights[0];
+      const float far = std::sqrt(light.pos.x() * light.pos.x() + light.pos.y() * light.pos.y() +
+                                  light.pos.z() * light.pos.z());
+      float seen[3];
+      // The game takes the light to view space under an object's own turned matrix, so that it turns
+      // with the object: the new direction goes through the same turn, found from the old one.
+      float toward[3] = {sRelight->toward[0], sRelight->toward[1], sRelight->toward[2]};
+      const float* const was = sRelight->towardWas;
+      if (far > 0.f && static_cast<size_t>(v) < sRelInvertible.size() && sRelInvertible[v] &&
+          was[0] * was[0] + was[1] * was[1] + was[2] * was[2] > 0.5f) {
+        const float at[3] = {light.pos.x(), light.pos.y(), light.pos.z()};
+        float now[3];
+        transform_direction(sRelInverses[v], at, now);
+        const float size = std::sqrt(now[0] * now[0] + now[1] * now[1] + now[2] * now[2]);
+        for (auto& c : now) {
+          c /= size;
+        }
+        const float dot = now[0] * was[0] + now[1] * was[1] + now[2] * was[2];
+        if (dot < 0.99999f) {
+          if (std::abs(now[1] - was[1]) < 0.02f) { // about the upright axis, as nearly all are
+            const float turn = std::atan2(now[0], now[2]) - std::atan2(was[0], was[2]);
+            const float s = std::sin(turn);
+            const float c = std::cos(turn);
+            const float x = toward[0];
+            const float z = toward[2];
+            toward[0] = c * x + s * z;
+            toward[2] = c * z - s * x;
+          } else if (dot > -0.999f) { // the least turn that takes the one to the other
+            const float k[3] = {was[1] * now[2] - was[2] * now[1], was[2] * now[0] - was[0] * now[2],
+                                was[0] * now[1] - was[1] * now[0]};
+            const float along = (k[0] * toward[0] + k[1] * toward[1] + k[2] * toward[2]) / (1.f + dot);
+            const float x = toward[0];
+            const float y = toward[1];
+            const float z = toward[2];
+            toward[0] = dot * x + (k[1] * z - k[2] * y) + k[0] * along;
+            toward[1] = dot * y + (k[2] * x - k[0] * z) + k[1] * along;
+            toward[2] = dot * z + (k[0] * y - k[1] * x) + k[2] * along;
+          }
+        }
+      }
+      transform_direction(sRelViews[v], toward, seen);
+      const float length = std::sqrt(seen[0] * seen[0] + seen[1] * seen[1] + seen[2] * seen[2]); // a view can scale
+      for (auto& c : seen) {
+        c = length > 0.f ? c / length : 0.f;
+      }
+      light.pos = Vec4<float>{seen[0] * far, seen[1] * far, seen[2] * far, light.pos.w()};
+      std::copy_n(sRelight->light, 3, light.color.m);
+    }
+    changed = true;
+  }
+  sStats.drawsRelit += changed;
 }
 
 // A replay's placing of the uniform about to be built: a hidden task's draws collapse to a
@@ -6304,24 +9129,32 @@ void place() noexcept {
       move = &found->second;
     }
   }
-  if (!p.invertible || (!p.moved && move == nullptr)) {
+  // A body's draws go from where it stands in the tick to where it is shown.
+  const BodyPose* const posed = task_pose(sTask);
+  if (!p.invertible || (!p.moved && move == nullptr && posed == nullptr)) {
     return;
   }
-  const Affine delta = move != nullptr ? compose(p.camera, compose(relative_move(*move, sAnchor), p.inverse)) : p.delta;
+  const Affine delta = posed != nullptr  ? compose(p.camera, compose(posed->move, p.inverse))
+                       : move != nullptr ? compose(p.camera, compose(relative_move(*move, sAnchor), p.inverse))
+                                         : p.delta;
+  const Affine turned = sFacing.how != AURORA_REPLAY_FACING_NONE && p.last && sCameraSet ? face(p, delta) : delta;
   swap_begin(SwapMatrices | SwapLights);
   for (auto& m : state.pnMtx) {
-    m.pos = compose(delta, m.pos);
-    m.nrm = compose(delta, m.nrm, true);
+    m.pos = compose(turned, m.pos);
+    m.nrm = compose(turned, m.nrm, true);
   }
+  // The lights stand in the world, or move with a task that is moved whole; a body turns under
+  // them.
+  const Affine lit = posed != nullptr ? compose(p.camera, p.inverse) : delta;
   for (auto& light : state.lights) {
     float in[3] = {light.pos.x(), light.pos.y(), light.pos.z()};
     float out[3];
-    transform_point(delta, in, out);
+    transform_point(lit, in, out);
     light.pos = Vec4<float>{out[0], out[1], out[2], light.pos.w()};
     in[0] = light.dir.x();
     in[1] = light.dir.y();
     in[2] = light.dir.z();
-    transform_direction(delta, in, out);
+    transform_direction(lit, in, out);
     light.dir = Vec4<float>{out[0], out[1], out[2], light.dir.w()};
   }
   ++sStats.drawsPlaced;
@@ -6332,8 +9165,9 @@ void place() noexcept {
 // for the views that are the tick's last), and whether anything is placed at all.
 void prepare_placements() noexcept {
   sPlacing = false;
-  sCameraBlend = sTunables.camera != 0.f && !sCut && sTunables.blend != 0.f && sMotion != 1.f &&
-                 !sViews.empty() && sViews.size() == sPrevViews.size() && sRelViews.size() == sViews.size();
+  sInWorld = (sTunables.camera != 0.f || sCameraApart) && !sCut && sTunables.blend != 0.f && !sViews.empty() &&
+             sViews.size() == sPrevViews.size() && sRelViews.size() == sViews.size();
+  sCameraBlend = sInWorld && sMotion != 1.f;
   sPlacements.assign(sRelViews.size(), Placement{});
   const bool anyMoves = !sMoves.empty();
   sLens = sZoom != 1.f || sReach != 0.f;
@@ -6362,7 +9196,29 @@ void prepare_placements() noexcept {
     }
     sPlacing |= moved;
   }
+  for (auto& [task, body] : sPoses) {
+    // Seen from the anchor, like the draws they move.
+    const auto from_anchor = [](Affine m) {
+      m.m0.m[3] = static_cast<float>(m.m0.m[3] - sAnchor[0]);
+      m.m1.m[3] = static_cast<float>(m.m1.m[3] - sAnchor[1]);
+      m.m2.m[3] = static_cast<float>(m.m2.m[3] - sAnchor[2]);
+      return m;
+    };
+    const Affine shown = from_anchor(body.shown);
+    const Affine still = from_anchor(body.current);
+    Affine back;
+    body.placed = !sViews.empty() && invert(still, back);
+    if (body.placed) {
+      body.move = compose(shown, back);
+      sPlacing = true;
+    }
+    body.carried = body.placed && body.previous && invert(from_anchor(*body.previous), back);
+    if (body.carried) {
+      body.carry = compose(still, back);
+    }
+  }
   sPlacing |= !sHidden.empty() || (anyMoves && !sViews.empty()) || sHide2d || (sLens && !sViews.empty());
+  sPlacing |= sRelight.has_value(); // a light's place depends on the view
 }
 
 namespace {
@@ -6419,20 +9275,32 @@ void after_uniform() noexcept {
 
 namespace testing {
 
+bool turn_held(std::span<const float> then, std::span<const float> half, std::span<const float> now) {
+  return replay::turn_held(then.empty() ? nullptr : then.data(), half.data(), now.data(), static_cast<u32>(now.size() / 3));
+}
+
 // The pairs of the two ticks set, and everything put back.
-static std::vector<s32> pairs_found(const Tunables& was, Moved* moved = nullptr) {
-  // A camera that stands still.
+static std::vector<s32> pairs_found(const Tunables& was, Moved* moved = nullptr, std::vector<int>* held = nullptr,
+                                    float back = 0.f, std::vector<std::array<float, 3>>* then = nullptr) {
+  // A camera that stands still, or draws back.
   const std::vector<std::optional<Affine>> moves{
-      Affine{Vec4<float>{1.f, 0.f, 0.f, 0.f}, Vec4<float>{0.f, 1.f, 0.f, 0.f}, Vec4<float>{0.f, 0.f, 1.f, 0.f}}};
+      Affine{Vec4<float>{1.f, 0.f, 0.f, 0.f}, Vec4<float>{0.f, 1.f, 0.f, 0.f}, Vec4<float>{0.f, 0.f, 1.f, -back}}};
   u32 matched = 0;
   u32 rejected = 0;
   match_draws(matched, rejected, moves);
   if (moved != nullptr) {
-    *moved = {matched, rejected};
+    *moved = {matched, rejected, sPrevPositions};
   }
   std::vector<s32> pairs;
   for (const auto& d : sDraws) {
     pairs.push_back(d.match);
+    if (held != nullptr) {
+      held->push_back(d.lens);
+    }
+    if (then != nullptr) {
+      const float* at = d.match >= 0 ? sPrevDraws[d.match].centroid : d.centroid;
+      then->push_back({at[0], at[1], at[2]});
+    }
   }
   sDraws.clear();
   sPrevDraws.clear();
@@ -6442,9 +9310,12 @@ static std::vector<s32> pairs_found(const Tunables& was, Moved* moved = nullptr)
   return pairs;
 }
 
-std::vector<s32> pair_draws(std::span<const Draw> previous, std::span<const Draw> current, bool names, Moved* moved) {
+std::vector<s32> pair_draws(std::span<const Draw> previous, std::span<const Draw> current, bool names, Moved* moved,
+                            std::vector<int>* held, float back, std::vector<std::array<float, 3>>* then, float puffs) {
   const Tunables was = sTunables;
   sTunables = Tunables{};
+  sTunables.lensPuff = puffs;
+  sTunables.newCamera = then != nullptr ? 1.f : 0.f;
   sTunables.byName = names ? 1.f : 0.f;
   const auto fill = [](std::span<const Draw> from, std::vector<DrawRecord>& to, std::vector<float>& positions) {
     to.clear();
@@ -6458,10 +9329,22 @@ std::vector<s32> pair_draws(std::span<const Draw> previous, std::span<const Draw
       r.radius = d.radius;
       r.view = 0;
       r.name = d.name;
-      r.part = d.part;
+      r.namePart = d.part;
+      r.slides = d.slides;
+      r.item = d.item;
       r.identity = true;
       r.stages = 1;
       r.additive = d.additive;
+      r.sheer = d.sheer;
+      r.solid = d.solid;
+      r.nearPlane = d.nearPlane;
+      r.slope[0] = 0.52f;
+      r.slope[1] = 0.43f;
+      if (d.flat) {
+        r.view = -1;
+        r.clrCount = 1;
+      }
+      r.key.prim = GX_TRIANGLESTRIP;
       const float s = d.radius / std::sqrt(2.f);
       if (d.corners != decltype(d.corners){}) {
         for (const auto& c : d.corners) {
@@ -6479,10 +9362,69 @@ std::vector<s32> pair_draws(std::span<const Draw> previous, std::span<const Draw
   };
   fill(previous, sPrevDraws, sPrevPositions);
   fill(current, sDraws, sPositions);
-  return pairs_found(was, moved);
+  // An item is the previous tick's of the same number, when that has one.
+  sItemPairs.clear();
+  for (const auto& d : current) {
+    for (u32 item = static_cast<u32>(sItemPairs.size()) + 1; item <= d.item; ++item) {
+      const bool there = std::any_of(previous.begin(), previous.end(), [&](const Draw& p) { return p.item == item; });
+      sItemPairs.push_back(there ? item : 0);
+    }
+  }
+  for (const auto& d : current) {
+    if (d.item != 0 && d.was != 0) {
+      const bool grows = (d.was & AURORA_REPLAY_ITEM_GROWS) != 0;
+      sItemGrows.resize(sItemPairs.size());
+      sItemGrows[d.item - 1] = grows ? d.was & ~AURORA_REPLAY_ITEM_GROWS : 0;
+      sItemPairs[d.item - 1] = grows ? 0 : d.was;
+    }
+  }
+  sItemsOn = !sItemPairs.empty();
+  sItemPoses.clear();
+  for (const auto& d : current) {
+    if (d.with != 0) {
+      sItemPoses.push_back({.item = d.item, .with = d.with});
+    }
+  }
+  sCarriedBy.clear();
+  for (const auto& d : current) {
+    if (d.carried != 0) {
+      sCarriedBy[d.item] = d.carried;
+    }
+  }
+  const auto pairs = pairs_found(was, moved, held, back, then);
+  sItemPoses.clear();
+  sCarriedBy.clear();
+  sItemsOn = false;
+  sItemPairs.clear();
+  sItemGrows.clear();
+  return pairs;
 }
 
-std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> current, bool names, bool byPlace) {
+std::vector<std::array<float, 3>> stood(std::span<const Draw> previous, std::span<const Draw> current, float back,
+                                        s32* partner) {
+  std::vector<std::array<float, 3>> then;
+  if (partner != nullptr) {
+    Record shared{};
+    shared.view = 0;
+    std::memcpy(&shared.m.pos[0], IdentityMatrix, sizeof(IdentityMatrix));
+    Record own = shared;
+    shared.item = SharedItem;
+    own.item = current.back().item;
+    own.match = 0;
+    sPrevious.assign(1, shared);
+    sCurrent.assign(1, own);
+  }
+  pair_draws(previous, current, true, nullptr, nullptr, back, &then);
+  if (partner != nullptr) {
+    *partner = sCurrent.front().match;
+    sCurrent.clear();
+    sPrevious.clear();
+  }
+  return then;
+}
+
+std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> current, bool names, bool byPlace,
+                           float back) {
   const Tunables was = sTunables;
   sTunables = Tunables{};
   sTunables.byName = names ? 1.f : 0.f;
@@ -6494,9 +9436,12 @@ std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> c
       Record r{};
       r.m.pos[0] = {Vec4<float>{1.f, 0.f, 0.f, set.at[0]}, Vec4<float>{0.f, 1.f, 0.f, set.at[1]},
                     Vec4<float>{0.f, 0.f, 1.f, set.at[2]}};
+      r.view = 0;
+      r.item = set.item;
+      r.key.posDesc = set.direct ? GX_DIRECT : GX_INDEX16;
       r.textures = set.textures;
       r.name = set.shared ? 0 : set.name;
-      r.part = set.part;
+      r.namePart = set.part;
       if (set.shared) {
         sharedNames.push_back(set.name);
       }
@@ -6505,7 +9450,22 @@ std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> c
   };
   fill(previous, sPrevious, sPrevSharedNames);
   fill(current, sCurrent, sSharedNames);
+  const auto view = [](float z) {
+    return Affine{Vec4<float>{1.f, 0.f, 0.f, 0.f}, Vec4<float>{0.f, 1.f, 0.f, 0.f}, Vec4<float>{0.f, 0.f, 1.f, z}};
+  };
+  sPrevViews.assign(1, view(0.f));
+  sViews.assign(1, view(-back));
+  for (u32 item = 1; item <= 16; ++item) {
+    sItemPairs.push_back(item); // each is what it was
+  }
+  sPrevItemTick = 1;
+  sItemTick = 2;
   match();
+  sPrevItemTick.reset();
+  sItemTick.reset();
+  sItemPairs.clear();
+  sPrevViews.clear();
+  sViews.clear();
   std::vector<s32> pairs;
   for (const auto& r : sCurrent) {
     pairs.push_back(r.match);
@@ -6518,6 +9478,258 @@ std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> c
   sCut = false;
   sTunables = was;
   return pairs;
+}
+
+// Sets both ticks, the same draws in each, and asks `what` with the camera's move.
+template <typename What>
+static auto both_ticks(std::span<const Draw> previous, std::span<const Draw> current, float cameraX, const What& what) {
+  const auto fill = [](std::span<const Draw> from, std::vector<DrawRecord>& to) {
+    to.clear();
+    for (const auto& d : from) {
+      DrawRecord r;
+      r.view = 0;
+      r.identity = true;
+      r.match = static_cast<s32>(to.size()); // the same draws in both
+      r.item = d.item;
+      std::copy(std::begin(d.at), std::end(d.at), r.centroid);
+      r.radius = d.radius;
+      to.push_back(r);
+    }
+  };
+  fill(previous, sPrevDraws);
+  fill(current, sDraws);
+  const float move[12] = {1.f, 0.f, 0.f, -cameraX, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+  sItemPoses.clear();
+  for (const auto& d : current) {
+    if (d.item != 0) {
+      sItemPoses.push_back({.item = d.item, .with = d.with});
+    }
+  }
+  const std::vector<u32> pairs = std::exchange(sItemPairs, {1, 2, 3}); // each is what it was
+  const auto got = what({from_flat(move)});
+  sItemPairs = pairs;
+  sItemPoses.clear();
+  sPrevDraws.clear();
+  sDraws.clear();
+  return got;
+}
+
+bool body_jumped(std::span<const Draw> previous, std::span<const Draw> current, float cameraX, float share,
+                 bool cameraJumps, bool afterNewShot) {
+  const float was = std::exchange(sTunables.cutNewJump, 0.8f);
+  const float wasAfter = std::exchange(sTunables.cutNewJumpAfter, 0.5f);
+  const bool jumped = both_ticks(previous, current, cameraX, [&](const std::vector<std::optional<Affine>>& moves) {
+    return put_elsewhere(body_steps(moves), share, cameraJumps, afterNewShot);
+  });
+  sTunables.cutNewJump = was;
+  sTunables.cutNewJumpAfter = wasAfter;
+  return jumped;
+}
+
+bool stood_still(std::span<const Draw> previous, std::span<const Draw> current, float cameraX) {
+  return both_ticks(previous, current, cameraX,
+                    [](const std::vector<std::optional<Affine>>& moves) { return any_stood_still(moves); });
+}
+
+float body_went(std::span<const Draw> previous, std::span<const Draw> current, float cameraX) {
+  return both_ticks(previous, current, cameraX,
+                    [](const std::vector<std::optional<Affine>>& moves) { return body_steps(moves).sizes; });
+}
+
+std::vector<std::array<float, 3>> filled(float went) {
+  const Tunables was = sTunables;
+  sTunables = Tunables{};
+  sTunables.poseFill = 1.f;
+  constexpr float Triangle[9] = {0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+  const auto at = [](float x) {
+    return from_flat(std::array<float, 12>{1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, -50.f}.data());
+  };
+  // Three pieces of one item: one that was there, one with a pose alone, bent as it goes, and one with neither.
+  sItemPairs = {1};
+  sItemsOn = true;
+  sPrevItemMatrices = {std::nullopt, at(0.f)};
+  sItemMatrices = {std::nullopt, at(went)};
+  sItemPoses = {{.item = 1, .view = 0}};
+  const auto piece = [&](std::vector<DrawRecord>& to, std::vector<float>& positions, float x, s32 pose) {
+    DrawRecord d;
+    d.key.prim = GX_TRIANGLESTRIP;
+    d.key.vtxCount = 3;
+    d.posCount = 3;
+    d.item = 1;
+    d.view = 0;
+    d.identity = d.solid = true;
+    d.pose = pose;
+    d.radius = 1.f;
+    d.first = static_cast<u32>(positions.size());
+    transform_point(at(x), Triangle, d.centroid);
+    for (int v = 0; v < 3; ++v) {
+      float p[3];
+      transform_point(at(x), &Triangle[v * 3], p);
+      positions.insert(positions.end(), p, p + 3);
+    }
+    to.push_back(d);
+  };
+  piece(sPrevDraws, sPrevPositions, 0.f, -1);
+  piece(sDraws, sPositions, went, 0);
+  piece(sDraws, sPositions, went, 1);
+  piece(sDraws, sPositions, went, -1);
+  sDraws[0].match = 0;
+  for (const float bend : {0.f, 3.f}) {
+    sPoseDraws.push_back({.vtxCount = 3, .pose = 0, .placed = true, .first = static_cast<u32>(sPosePositions.size())});
+    for (int v = 0; v < 3; ++v) {
+      float p[3];
+      transform_point(at(went), &Triangle[v * 3], p);
+      p[1] += bend;
+      sPosePositions.insert(sPosePositions.end(), p, p + 3);
+    }
+  }
+  prepare_poses();
+  // Where the first corner of each stands half way.
+  std::vector<std::array<float, 3>> half;
+  for (const auto& d : sDraws) {
+    std::array<float, 3> h{sPositions[d.first], sPositions[d.first + 1], sPositions[d.first + 2]};
+    if (d.pose >= 0) {
+      const auto& pose = sPoseDraws[d.pose];
+      transform_point(sItemPoses[pose.pose].viewed, &sPosePositions[pose.first], h.data());
+    } else if (d.match >= 0) {
+      for (int c = 0; c < 3; ++c) {
+        h[c] = 0.5f * (h[c] + sPrevPositions[sPrevDraws[d.match].first + c]);
+      }
+    }
+    half.push_back(h);
+  }
+  sItemPairs.clear();
+  sItemsOn = false;
+  sPrevItemMatrices.clear();
+  sItemMatrices.clear();
+  sItemPoses.clear();
+  sPoseDraws.clear();
+  sPosePositions.clear();
+  sPrevDraws.clear();
+  sDraws.clear();
+  sPrevPositions.clear();
+  sPositions.clear();
+  sPrevRaw.clear();
+  sTunables = was;
+  return half;
+}
+
+bool new_shot_cuts(std::span<const u32> before, std::span<const u32> now, float turn, float gone) {
+  const Tunables was = sTunables;
+  sTunables = Tunables{};
+  const auto fill = [](std::span<const u32> items, std::vector<DrawRecord>& to) {
+    to.clear();
+    for (const u32 item : items) {
+      DrawRecord r;
+      r.view = 0;
+      r.item = item;
+      to.push_back(r);
+    }
+  };
+  fill(before, sPrevDraws);
+  fill(now, sDraws);
+  const std::vector<u32> pairs = std::exchange(sItemPairs, {});
+  for (u32 item = 1; item <= 1000; ++item) {
+    sItemPairs.push_back(item); // each is what it was
+  }
+  sItemsOn = true;
+  const bool cut = camera_jumps(turn, gone) && new_share() > sTunables.cutNew;
+  sItemsOn = false;
+  sItemPairs = pairs;
+  sPrevDraws.clear();
+  sDraws.clear();
+  sTunables = was;
+  return cut;
+}
+
+float inside(std::span<const Draw> previous, std::span<const Draw> current) {
+  const auto fill = [](std::span<const Draw> from, std::vector<DrawRecord>& to, std::vector<float>& positions) {
+    to.clear();
+    positions.clear();
+    for (const auto& d : from) {
+      DrawRecord r;
+      r.key.vtxCount = 4;
+      r.key.prim = GX_TRIANGLESTRIP;
+      r.posCount = 3;
+      r.first = static_cast<u32>(positions.size());
+      r.view = 0;
+      r.item = d.item;
+      r.identity = r.solid = true;
+      r.radius = d.radius;
+      r.nearPlane = d.nearPlane;
+      r.slope[0] = 0.52f;
+      r.slope[1] = 0.43f;
+      std::copy(std::begin(d.at), std::end(d.at), r.centroid);
+      for (const auto& c : d.corners) {
+        positions.insert(positions.end(), c.begin(), c.end());
+      }
+      to.push_back(r);
+    }
+  };
+  fill(previous, sPrevDraws, sPrevPositions);
+  fill(current, sDraws, sPositions);
+  for (size_t i = 0; i < sDraws.size(); ++i) {
+    sDraws[i].match = static_cast<s32>(i); // the same draws in both
+  }
+  const float more = goes_inside();
+  sDraws.clear();
+  sPrevDraws.clear();
+  sPositions.clear();
+  sPrevPositions.clear();
+  return more;
+}
+
+std::vector<s32> shared_partners(std::span<const SharedDraw> draws, bool lensMoved, std::vector<SharedFrom>* from) {
+  Record prev{.key = {.posDesc = GX_DIRECT}};
+  prev.item = SharedItem;
+  sPrevious.assign(1, prev);
+  sCurrent.clear();
+  sDraws.clear();
+  sBuilds.clear();
+  sBuildRecords.clear();
+  u32 place = 0;
+  for (const auto& d : draws) {
+    ++place;
+    if (sBuildRecords.empty() || sBuildRecords.back() != d.record) {
+      sBuilds.push_back(place);
+      sBuildRecords.push_back(d.record);
+    }
+    while (sCurrent.size() <= d.record) {
+      Record& r = sCurrent.emplace_back(prev);
+      r.match = 0;
+      r.m.proj.m0[0] = lensMoved ? 2.f + static_cast<float>(d.lens) : prev.m.proj.m0[0];
+      r.m.pos[0].m0[3] = d.at;
+    }
+    if (d.item != 0) {
+      sCurrent[d.record].item = d.item;
+    }
+    DrawRecord r;
+    r.place = place;
+    r.match = d.paired ? 0 : -1;
+    if (d.positions) {
+      sDraws.push_back(r);
+    }
+  }
+  sItemsOn = true;
+  drop_shared_partners();
+  std::vector<s32> partners;
+  if (from != nullptr) {
+    from->clear();
+  }
+  for (const auto& r : sCurrent) {
+    partners.push_back(r.match);
+    if (from != nullptr) {
+      const Matrices& m = r.match >= 0 ? sPrevious[r.match].m : r.m;
+      from->push_back({m.pos[0].m0[3], m.proj.m0[0]});
+    }
+  }
+  sItemsOn = false;
+  sPrevious.clear();
+  sCurrent.clear();
+  sDraws.clear();
+  sBuilds.clear();
+  sBuildRecords.clear();
+  return partners;
 }
 
 std::vector<s32> pair_rows(std::span<const Row> previous, std::span<const Row> current, bool sheets) {
@@ -6592,6 +9804,7 @@ std::vector<s32> uniform_records(std::span<const Uniform> draws, bool standing) 
   sCurrent.clear();
   sCurrentByHash.clear();
   sBuilds.clear();
+  sBuildRecords.clear();
   sPrimIndex = 0;
   sStanding = -1;
   sTunables = was;
@@ -6608,7 +9821,7 @@ using namespace aurora::gx::replay;
 void aurora_replay_enable(bool enabled) {
   sEnabled = enabled;
   if (!enabled) {
-    sCapturing = sRecording = sReady = false;
+    sCapturing = sRecording = sReady = sResting = false;
     sCapture = {};
     sMarks = {};
     sMarkBytes = {};
@@ -6620,6 +9833,7 @@ void aurora_replay_enable(bool enabled) {
     sDraws = {};
     sPrevDraws = {};
     sBuilds = {};
+    sBuildRecords = {};
     sPositions = {};
     sPrevPositions = {};
     sRaw = {};
@@ -6642,9 +9856,26 @@ void aurora_replay_enable(bool enabled) {
     sPrevMoves = {};
     sScreenMoves = {};
     sPrevScreenMoves = {};
+    sItemPairs = {};
+    sItemGrows = {};
+    sItemMatrices = {};
+    sPrevItemMatrices = {};
+    sItemTick.reset();
+    sPrevItemTick.reset();
     sTaskDraws = {};
     sHidden = {};
+    sStill = {};
     sMoves = {};
+    sPoses = {};
+    sPosing = false;
+    sItemPoses = {};
+    sPoseDraws = {};
+    sPosePositions = {};
+    sPoseMatrices = {};
+    sPosesByPlace = {};
+    sPosesTaken = {};
+    sPosedItems = {};
+    sCarriedBy = {};
     sWorldPositions = {};
     sPrevWorldPositions = {};
     sWorldRecords = {};
@@ -6674,6 +9905,7 @@ void aurora_replay_begin_tick() {
     aurora::gfx::detail::defer_frame_encoding();
   }
   sReady = false;
+  sResting = false;
   sSkip = false;
   sPrevious = std::move(sCurrent);
   sCurrent.clear();
@@ -6708,14 +9940,43 @@ void aurora_replay_begin_tick() {
   sRelInvertible.clear();
   sView = -1;
   sTask = 0;
+  sItem = 0;
+  sPart = 0;
+  sPartOrder = 0;
+  sItemPairs.clear();
+  sItemGrows.clear();
+  sPrevItemMatrices = std::move(sItemMatrices);
+  sItemMatrices.clear();
+  sPrevItemTick = sItemTick;
+  sItemTick.reset();
+  sPosing = false;
+  sItemPoses.clear();
+  sPoseDraws.clear();
+  sPosePositions.clear();
+  sPoseMatrices.clear();
+  sPosesByPlace.clear();
+  sPosesTaken.clear();
+  sPosedItems.clear();
+  sCarriedBy.clear();
+  sDrawPose = -1;
+  sFacing = {};
   sName = 0;
   sTaskDraws.clear();
+  sTaskUnmarked.clear();
   sHidden.clear();
+  sStill.clear();
   sMoves.clear();
+  sRecolors.clear();
+  sPoses.clear();
   sTickDrawsInTask = 0;
   sTickDrawsUnderView = 0;
   sWrittenView = false;
   sWrittenTask = 0;
+  sWrittenItem = 0;
+  sWrittenPart = 0;
+  sWrittenPartOrder = 0;
+  sWrittenFacing = {};
+  sListParts.clear();
   sWrittenName = 0;
   sDrawIndex = 0;
   sPrimIndex = 0;
@@ -6724,6 +9985,7 @@ void aurora_replay_begin_tick() {
   sUvUnpaired = 0;
   sCurrentByHash.clear();
   sBuilds.clear();
+  sBuildRecords.clear();
   sCapture.clear();
   sMarks.clear();
   sMarkBytes.clear();
@@ -6809,6 +10071,27 @@ void aurora_replay_end_tick() {
   sReady = false;
 }
 
+void aurora_replay_rest_tick() {
+  sResting = sReady;
+  aurora_replay_end_tick();
+}
+
+bool aurora_replay_draw_under(float motion, float looks) {
+  if (!sResting || sSkip) {
+    return false;
+  }
+  aurora::sync_game_thread();
+  fifo::drain(); // what this frame has so far; the replay then finds nothing waiting
+  const auto live = snapshot();
+  fifo::save_draw_cache(2);
+  sReady = true;
+  const bool drawn = aurora_replay_draw_at(motion, looks);
+  sReady = false;
+  g_gxState = *live;
+  fifo::restore_draw_cache(2);
+  return drawn;
+}
+
 void aurora_replay_skip_tick() {
   if (sRecording && !sSkip) {
     sSkip = true;
@@ -6865,6 +10148,114 @@ void aurora_replay_task(uint64_t task) {
   sWrittenTask = task;
 }
 
+void aurora_replay_item(uint32_t item, const float* matrix) {
+  if (!sCapturing || fifo::in_display_list() || item == sWrittenItem) {
+    return;
+  }
+  fifo::write_u8(GX_AURORA);
+  fifo::write_u16(GX_AURORA_REPLAY_ITEM);
+  fifo::write_u32(item);
+  fifo::write_u8(matrix != nullptr ? 1 : 0);
+  for (int i = 0; matrix != nullptr && i < 12; ++i) {
+    fifo::write_f32(matrix[i]);
+  }
+  sWrittenItem = item;
+  sWrittenPart = 0;
+  sWrittenPartOrder = 0;
+}
+
+bool aurora_replay_pose(AuroraReplayPose what) {
+  if (!sCapturing || fifo::in_display_list()) {
+    return false;
+  }
+  if (what == AURORA_REPLAY_POSE_LIST) {
+    GXFlush(); // what waits to be sent is of the state kept, not of the list
+  }
+  fifo::write_u8(GX_AURORA);
+  fifo::write_u16(GX_AURORA_REPLAY_POSE);
+  fifo::write_u8(static_cast<u8>(what));
+  return true;
+}
+
+void aurora_replay_pose_with(uint32_t item) {
+  if (!sCapturing || fifo::in_display_list()) {
+    return;
+  }
+  fifo::write_u8(GX_AURORA);
+  fifo::write_u16(GX_AURORA_REPLAY_POSE);
+  fifo::write_u8(AURORA_REPLAY_POSE_WITH);
+  fifo::write_u32(item);
+}
+
+void aurora_replay_part(uint64_t part, uint32_t order) {
+  if (!sCapturing) {
+    return;
+  }
+  if (fifo::in_display_list()) {
+    if (sRecordedList != nullptr) {
+      sListParts[sRecordedList].push_back({fifo::display_list_size(), order, part});
+    }
+    return;
+  }
+  if (part == sWrittenPart && order == sWrittenPartOrder) {
+    return;
+  }
+  fifo::write_u8(GX_AURORA);
+  fifo::write_u16(GX_AURORA_REPLAY_PART);
+  fifo::write_u64(part);
+  fifo::write_u32(order);
+  sWrittenPart = part;
+  sWrittenPartOrder = order;
+}
+
+void aurora_replay_facing(AuroraReplayFacing facing, const float* pivot) {
+  if (!sCapturing) {
+    return;
+  }
+  Facing given;
+  if (facing != AURORA_REPLAY_FACING_NONE && pivot != nullptr) {
+    given = {static_cast<u8>(facing), {pivot[0], pivot[1], pivot[2]}};
+  }
+  if (fifo::in_display_list()) {
+    if (sRecordedList != nullptr) {
+      // Written each time it changes in the list, and always the first time: what is in force when
+      // the list is called is not known here.
+      auto& parts = sListParts[sRecordedList];
+      const auto last = std::find_if(parts.rbegin(), parts.rend(), [](const ListPart& p) { return p.turns; });
+      if (last == parts.rend() || !(last->facing == given)) {
+        parts.push_back({.at = fifo::display_list_size(), .order = 0, .part = 0, .turns = true, .facing = given});
+      }
+    }
+    return;
+  }
+  if (given == sWrittenFacing) {
+    return;
+  }
+  fifo::write_u8(GX_AURORA);
+  fifo::write_u16(GX_AURORA_REPLAY_FACING);
+  fifo::write_u8(given.how);
+  for (const float v : given.pivot) {
+    fifo::write_f32(v);
+  }
+  sWrittenFacing = given;
+}
+
+void aurora_replay_item_pairs(uint32_t tick, const uint32_t* previous, uint32_t count) {
+  if (!sEnabled) {
+    return;
+  }
+  sItemPairs.assign(previous, previous + count);
+  sItemGrows.clear();
+  for (uint32_t i = 0; i < count; ++i) {
+    if ((previous[i] & AURORA_REPLAY_ITEM_GROWS) != 0) {
+      sItemGrows.resize(count);
+      sItemGrows[i] = previous[i] & ~AURORA_REPLAY_ITEM_GROWS;
+      sItemPairs[i] = 0; // new, to everything but grow_new_pieces
+    }
+  }
+  sItemTick = tick;
+}
+
 void aurora_replay_name(uint64_t name, uint32_t part) {
   // Said again for each thing, the same name too: two of one name and part in a tick are no name (match_draws).
   if (!sCapturing || fifo::in_display_list() || (name == 0 && sWrittenName == 0)) {
@@ -6888,6 +10279,8 @@ void aurora_replay_hide_task(uint64_t task, bool hidden) {
   }
 }
 
+void aurora_replay_still_task(uint64_t task) { sStill.insert(task); }
+
 void aurora_replay_move_task(uint64_t task, const float* world) {
   if (task == 0) {
     return;
@@ -6899,12 +10292,88 @@ void aurora_replay_move_task(uint64_t task, const float* world) {
   }
 }
 
+void aurora_replay_pose_task(uint64_t task, const float* previous, const float* current, const float* shown,
+                             float motion) {
+  if (task == 0) {
+    return;
+  }
+  if (current == nullptr || shown == nullptr) {
+    sPoses.erase(task);
+    return;
+  }
+  BodyPose& body = sPoses[task];
+  std::optional<Affine> before;
+  if (previous != nullptr) {
+    before = from_flat(previous);
+  }
+  const Affine now = from_flat(current);
+  const auto same = [](const Affine& a, const Affine& b) { return std::memcmp(&a, &b, sizeof(Affine)) == 0; };
+  if (before.has_value() != body.previous.has_value() || (before && !same(*before, *body.previous)) ||
+      !same(now, body.current)) {
+    body.fits.clear();
+  }
+  body.previous = before;
+  body.current = now;
+  body.shown = from_flat(shown);
+  body.motion = std::min(motion, 2.f);
+}
+
+bool aurora_replay_picture(float* view, float* projection) {
+  if (!sReplaying) {
+    return false;
+  }
+  if (view != nullptr && !sPlacements.empty() && sPlacements.back().invertible) {
+    const auto rows = flat(sPlacements.back().camera);
+    for (int r = 0; r < 3; ++r) {
+      std::copy_n(&rows[r * 4], 3, view + r * 3);
+    }
+  }
+  if (projection != nullptr && sLens) {
+    decltype(GXState::proj) proj;
+    static_assert(sizeof(proj) == sizeof(float) * 16);
+    std::memcpy(&proj, projection, sizeof(proj));
+    lens_projection(proj);
+    std::memcpy(projection, &proj, sizeof(proj));
+  }
+  return true;
+}
+
+bool aurora_replay_picture_move(float* move) {
+  if (!sReplaying || !sCameraSet || sViews.empty() || std::memcmp(&sCamera, &sViews.back(), sizeof(Affine)) == 0) {
+    return false;
+  }
+  Affine back;
+  if (!invert(sViews.back(), back)) {
+    return false;
+  }
+  const auto rows = flat(compose(sCamera, back));
+  std::copy_n(rows.begin(), 12, move);
+  return true;
+}
+
+void aurora_replay_relight(const AuroraReplayRelight* relight) {
+  sRelight = relight != nullptr ? std::optional(*relight) : std::nullopt;
+}
+
+void aurora_replay_recolor_task(uint64_t task, const AuroraReplayRecolor* recolor) {
+  if (task == 0) {
+    return;
+  }
+  if (recolor == nullptr) {
+    sRecolors.erase(task);
+  } else {
+    sRecolors[task] = *recolor;
+  }
+}
+
 void aurora_replay_set_camera(const float* view) {
   sCameraSet = view != nullptr;
   if (view != nullptr) {
     sCamera = from_flat(view);
   }
 }
+
+void aurora_replay_camera_apart(bool apart) { sCameraApart = apart; }
 
 void aurora_replay_set_lens(float zoom, float reach) {
   sZoom = zoom > 0.f ? zoom : 1.f;
@@ -6916,6 +10385,11 @@ void aurora_replay_hide_2d(bool hidden) { sHide2d = hidden; }
 uint32_t aurora_replay_task_draws(uint64_t task) {
   const auto it = sTaskDraws.find(task);
   return it != sTaskDraws.end() ? it->second : 0;
+}
+
+uint32_t aurora_replay_task_unmarked(uint64_t task) {
+  const auto it = sTaskUnmarked.find(task);
+  return it != sTaskUnmarked.end() ? it->second : 0;
 }
 
 bool aurora_replay_reads(const void* data, size_t size) {
@@ -6979,6 +10453,8 @@ bool aurora_replay_set_tunable(const char* name, float value) {
     sTunables.pairCamera = value;
   } else if (n == "forceview") {
     sTunables.forceView = value;
+  } else if (n == "facecheck") {
+    sTunables.faceCheck = value;
   } else if (n == "stillworld") {
     sTunables.stillWorld = value;
   } else if (n == "stillworldtol") {
@@ -6987,6 +10463,26 @@ bool aurora_replay_set_tunable(const char* name, float value) {
     sTunables.screenPairs = value;
   } else if (n == "screenjump") {
     sTunables.screenJump = value;
+  } else if (n == "cutnew") {
+    sTunables.cutNew = value;
+  } else if (n == "cutnewturn") {
+    sTunables.cutNewTurn = value;
+  } else if (n == "cutnewmove") {
+    sTunables.cutNewMove = value;
+  } else if (n == "cutnewplace") {
+    sTunables.cutNewPlace = value;
+  } else if (n == "cutnewjump") {
+    sTunables.cutNewJump = value;
+  } else if (n == "cutnewjumpshare") {
+    sTunables.cutNewJumpShare = value;
+  } else if (n == "cutnewjumpafter") {
+    sTunables.cutNewJumpAfter = value;
+  } else if (n == "cutnewjumpfar") {
+    sTunables.cutNewJumpFar = value;
+  } else if (n == "cutinside") {
+    sTunables.cutInside = value;
+  } else if (n == "cutlog") {
+    sTunables.cutLog = value;
   } else if (n == "cutturn") {
     sTunables.cutTurn = value;
   } else if (n == "cutturnratio") {
@@ -7017,6 +10513,10 @@ bool aurora_replay_set_tunable(const char* name, float value) {
     sTunables.worldJump = value;
   } else if (n == "worldjumpradius") {
     sTunables.worldJumpRadius = value;
+  } else if (n == "items") {
+    sTunables.items = value;
+  } else if (n == "poses") {
+    sTunables.poses = value;
   } else if (n == "samematerial") {
     sTunables.sameMaterial = value;
   } else if (n == "byname") {
@@ -7031,12 +10531,42 @@ bool aurora_replay_set_tunable(const char* name, float value) {
     sTunables.texSwap = value;
   } else if (n == "runmotion") {
     sTunables.runMotion = value;
+  } else if (n == "itemwhole") {
+    sTunables.itemWhole = value;
+  } else if (n == "itemcamera") {
+    sTunables.itemCamera = value;
+  } else if (n == "snapitem") {
+    sTunables.snapItem = value;
+  } else if (n == "snapmove") {
+    sTunables.snapMove = value;
+  } else if (n == "posefill") {
+    sTunables.poseFill = value;
+  } else if (n == "itemtwins") {
+    sTunables.itemTwins = value;
+  } else if (n == "newcamera") {
+    sTunables.newCamera = value;
+  } else if (n == "newplace") {
+    sTunables.newPlace = value;
+  } else if (n == "newaboard") {
+    sTunables.newAboard = value;
+  } else if (n == "itemcarried") {
+    sTunables.itemCarried = value;
+  } else if (n == "itemgrow") {
+    sTunables.itemGrow = value;
   } else if (n == "farcamera") {
     sTunables.farCamera = value;
   } else if (n == "sheets") {
     sTunables.sheets = value;
   } else if (n == "seams") {
     sTunables.seams = value;
+  } else if (n == "lens") {
+    sTunables.lens = value;
+  } else if (n == "lenspuff") {
+    sTunables.lensPuff = value;
+  } else if (n == "overlays") {
+    sTunables.overlays = value;
+  } else if (n == "layers") {
+    sTunables.layers = value;
   } else if (n == "runfromstill") {
     sTunables.runFromStill = value;
   } else {

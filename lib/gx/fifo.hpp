@@ -129,6 +129,8 @@ DrawDoneCallback set_draw_done_callback(DrawDoneCallback callback) noexcept;
 void begin_display_list(uint8_t* buf, uint32_t size);
 uint32_t end_display_list();
 bool in_display_list();
+/// Bytes written to the display list being recorded.
+inline uint32_t display_list_size() { return detail::sDlWritePos; }
 
 // Ensure all buffered commands have been processed.
 void drain();

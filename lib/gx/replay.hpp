@@ -79,11 +79,26 @@ bool crossfade_enabled() noexcept;
 // buffer valid until the next call; or the array's own bytes.
 const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) noexcept;
 
-// The stream's view and task commands (GX_AURORA_REPLAY_VIEW, GX_AURORA_REPLAY_TASK), as the
-// first decode and each replay meet them: the camera and the task the draws after them are
-// under. Nothing outside a kept tick or a replay.
+// The stream's view, task and item commands (GX_AURORA_REPLAY_VIEW, GX_AURORA_REPLAY_TASK,
+// GX_AURORA_REPLAY_ITEM), as the first decode and each replay meet them: the camera, the task
+// and the scene item the draws after them are under. Nothing outside a kept tick or a replay.
 void on_view(const float* view) noexcept;
 void on_task(u64 task) noexcept;
+void on_item(u32 item, const float* matrix) noexcept;
+void on_part(u64 part, u32 order) noexcept;
+void on_facing(u8 facing, const float* pivot) noexcept;
+// A pose of an item (GX_AURORA_REPLAY_POSE, aurora_replay_pose). While posing() the draws met are not
+// made: pose_draw keeps where the first decode's would have been.
+void on_pose(u8 what) noexcept;
+void on_pose_with(u32 item) noexcept;
+bool posing() noexcept;
+void pose_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* data) noexcept;
+// The parts named while a display list is recorded (aurora_replay_part), kept beside it until
+// the tick ends: list_begin forgets what a buffer's last list had, and list_call sends a list's
+// bytes with the parts in their places. False when it has none (or it is called while another
+// is recorded): nothing was sent.
+void list_begin(const void* list) noexcept;
+bool list_call(const void* list, u32 size) noexcept;
 void on_name(u64 name, u32 part) noexcept;
 
 // Around build_uniform: records the draw's matrices (first decode) or swaps in the
@@ -106,28 +121,68 @@ struct Draw {
   u64 name = 0;          // what it is a piece of (aurora_replay_name)
   u32 part = 0;          // which piece
   std::array<std::array<float, 3>, 4> corners{}; // of a quad that is not a square facing us; `at` is their mean
+  u32 item = 0;          // the scene item it is a draw of (aurora_replay_item), the same in both ticks
+  float nearPlane = 0.f; // how far before the eye it is cut
+  bool flat = false;     // laid over the picture, in no view, with colours of its own
+  u32 with = 0;          // the item that carries its item (aurora_replay_pose_with)
+  u32 carried = 0;       // ... when neither has a pose
+  bool slides = false;   // AURORA_REPLAY_PART_SLIDES
+  u32 was = 0;           // the item it was, when not `item`; with AURORA_REPLAY_ITEM_GROWS the one it grows from
+  bool sheer = false;    // seen through, by its alpha, and writes no depth
+  bool solid = false;    // writes depth
 };
 // What the camera cut test goes by: the pairs that moved, and those of them that went too far.
 struct Moved {
   u32 near = 0;
   u32 far = 0;
+  std::vector<float> then; // the previous tick's places, 12 floats a draw; those made for new pieces of a row last
 };
+// `held`: where each draw's positions are held past the lens, 0 nowhere, 1 at this tick's place, 2 at the last one's.
+// `puffs`: lenspuff.
 std::vector<s32> pair_draws(std::span<const Draw> previous, std::span<const Draw> current, bool names = true,
-                            Moved* moved = nullptr);
-// The same for the matrix sets things are drawn with, paired apart from the draws: alike in all but these.
+                            Moved* moved = nullptr, std::vector<int>* held = nullptr, float back = 0.f,
+                            std::vector<std::array<float, 3>>* then = nullptr, float puffs = 0.f);
+// Where each draw is blended from while the camera draws back so far: itself, when it has no partner. `partner`: the last
+// draw's item has a matrix set that was paired with one several things shared; the pair it is left with.
+std::vector<std::array<float, 3>> stood(std::span<const Draw> previous, std::span<const Draw> current, float back,
+                                        s32* partner = nullptr);
+// Whether a draw's pose has its own turn of this tick, held, and the pictures go straight from the pose to the tick:
+// its vertices in the last tick (none without a pair), in the pose and in this tick.
+bool turn_held(std::span<const float> then, std::span<const float> half, std::span<const float> now);
+// The same as pair_draws for the matrix sets things are drawn with, paired apart from the draws: alike in all but these.
 struct Set {
   float at[3];
   u64 textures;
   u64 name = 0;
   u32 part = 0;
   bool shared = false; // something else drew with it too
+  u32 item = 0;        // the scene item it is drawn with (aurora_replay_item), the same in both ticks
+  bool direct = false; // its positions are in the stream
 };
-std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> current, bool names = true, bool byPlace = false);
+// `back`: how far the camera drew back since the previous tick.
+std::vector<s32> pair_sets(std::span<const Set> previous, std::span<const Set> current, bool names = true,
+                           bool byPlace = false, float back = 0.f);
 // The same for draws given by their vertices in order, all alike but in place.
 using Row = std::vector<std::array<float, 3>>;
 std::vector<s32> pair_rows(std::span<const Row> previous, std::span<const Row> current, bool sheets = true);
 // Whether a view's camera cut that turned and went so far this tick and the last; `apart`: the scene opens half way.
 bool camera_cuts(float turn, float turnBefore, float gone, float goneBefore, bool apart = false);
+// How much more of the picture shows a solid thing from inside on the way between two ticks when the camera goes through it:
+// strips of four corners, each the same one in both, clockwise as seen from outside.
+float inside(std::span<const Draw> previous, std::span<const Draw> current);
+// Whether any of the draws, each the same in both ticks, stood still in the world while the camera went `cameraX` to the right.
+bool stood_still(std::span<const Draw> previous, std::span<const Draw> current, float cameraX);
+// Where three pieces of a posed item that went so far stand half way (posefill): one that was there in the last tick,
+// one with a pose alone, which has it 3 higher, and one with neither.
+std::vector<std::array<float, 3>> filled(float went);
+// How far the body that went furthest in the world went, in its own size.
+float body_went(std::span<const Draw> previous, std::span<const Draw> current, float cameraX);
+// Whether one went so far, for its size and in units, that it was put elsewhere: with this share of the picture new,
+// the camera jumping or not, and the tick before a new shot or not.
+bool body_jumped(std::span<const Draw> previous, std::span<const Draw> current, float cameraX, float share = 0.3f,
+                 bool cameraJumps = true, bool afterNewShot = false);
+// Whether a tick that draws the items `now` (one draw each), after one that drew `before`, is another shot.
+bool new_shot_cuts(std::span<const u32> before, std::span<const u32> now, float turn, float gone);
 // A tick's draws, and the record a replay blends each uniform it builds by (built or rebuilt), in order.
 struct Uniform {
   float state;          // draws in one state share a uniform
@@ -136,6 +191,23 @@ struct Uniform {
   bool rebuilt = false; // the replay does too (a blended array's own pipeline)
 };
 std::vector<s32> uniform_records(std::span<const Uniform> draws, bool standing = true);
+// A tick's draws and the record each is drawn with, every record paired with the last tick's only one, which several
+// items drew with: each record's partner once the draws are paired. `lensMoved`: the projection is another.
+struct SharedDraw {
+  u32 record;
+  bool paired = false;
+  u32 item = 0;          // the record's, 0 several
+  bool positions = true; // in the stream
+  int lens = 0;          // the record's, with `lensMoved`
+  float at = 0.f;        // where the record stands; the last tick's stood at 0
+};
+// What a record is blended from: where it stood and through which lens (the last tick's 0, its own 2 and up).
+struct SharedFrom {
+  float at;
+  float lens;
+};
+std::vector<s32> shared_partners(std::span<const SharedDraw> draws, bool lensMoved = true,
+                                 std::vector<SharedFrom>* from = nullptr);
 } // namespace testing
 
 } // namespace aurora::gx::replay

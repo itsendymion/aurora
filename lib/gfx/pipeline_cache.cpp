@@ -25,6 +25,8 @@
 #include <variant>
 #include <thread>
 
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_init.h>
 #include <SDL3/SDL_iostream.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
@@ -1020,18 +1022,16 @@ static void pipeline_worker() {
   tracy::SetThreadName("Pipeline compilation thread");
 #endif
 
-  bool hasMore = false;
   while (g_hasPipelineThread || g_pipelinesPerFrame < BuildPipelinesPerFrame) {
     PendingPipeline pending;
     bool requested = false;
     {
       std::unique_lock lock{g_pipelineMutex};
       if (g_hasPipelineThread) {
-        if (!hasMore) {
-          g_pipelineQueueCv.wait(lock, [] {
-            return !g_pipelineQueue.empty() || !g_backgroundPipelineQueue.empty() || g_pipelineThreadEnd;
-          });
-        }
+        // Asked again each time round: rebuild_pipeline_cache may have emptied the queue since the last pipeline.
+        g_pipelineQueueCv.wait(lock, [] {
+          return !g_pipelineQueue.empty() || !g_backgroundPipelineQueue.empty() || g_pipelineThreadEnd;
+        });
       } else if (g_pipelineQueue.empty() && g_backgroundPipelineQueue.empty()) {
         return;
       }
@@ -1053,7 +1053,6 @@ static void pipeline_worker() {
       std::lock_guard lock{g_pipelineMutex};
       g_pipelines.try_emplace(pending.hash, std::move(result));
       g_pendingPipelines.erase(pending.hash);
-      hasMore = !g_pipelineQueue.empty() || !g_backgroundPipelineQueue.empty();
       if (requested || (g_compilingBackground == pending.hash && g_compilingBackgroundRequested)) {
         --requestedPipelines;
       }
@@ -1281,6 +1280,37 @@ void end_pipeline_frame() {
   if (!g_hasPipelineThread) {
     pipeline_worker();
   }
+}
+
+void wait_requested_pipelines(std::chrono::milliseconds limit) {
+  if (!g_hasPipelineThread) {
+    return;
+  }
+  ZoneScoped;
+  const auto start = std::chrono::steady_clock::now();
+  std::unique_lock lock{g_pipelineMutex};
+  const uint32_t asked = detail::resources().stats.requestedPipelines;
+  if (asked == 0) {
+    return;
+  }
+  // The count changes only under the mutex, and the worker notifies after each pipeline.
+  const auto done = [] { return detail::resources().stats.requestedPipelines == 0 || g_pipelineThreadEnd; };
+  bool all = done();
+  while (!all && std::chrono::steady_clock::now() - start < limit) {
+    all = g_pipelineReadyCv.wait_for(lock, std::chrono::milliseconds{50}, done);
+#ifndef SDL_PLATFORM_ANDROID // where it can block, while the app is in the background
+    if (!all && SDL_IsMainThread()) {
+      // The events are read after the frame; taking them keeps the desktop from calling the window hung.
+      lock.unlock();
+      SDL_PumpEvents();
+      lock.lock();
+      all = done();
+    }
+#endif
+  }
+  lock.unlock();
+  const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+  Log.info("Waited {} ms for {} pipelines{}", waited.count(), asked, all ? "" : "; some are still compiling");
 }
 
 void note_pipeline_use(PipelineRef ref) {
