@@ -564,6 +564,8 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   if (g_gxState.blendMode == GX_BM_BLEND && g_gxState.blendFacDst == GX_BL_ONE && replay::crossfade_enabled()) {
     config.shaderConfig.fade = true;
   }
+  // An additive draw with a crossfade's shader goes fainter by the same number instead.
+  config.shaderConfig.dissolve = g_gxState.dissolve != 0 && !config.shaderConfig.fade;
   if (g_bumpMapping.enabled && g_gxState.projType == GX_PERSPECTIVE && config.shaderConfig.lineMode == 0 &&
       g_gxState.depthUpdate && g_gxState.colorUpdate && g_gxState.blendMode != GX_BM_SUBTRACT &&
       g_gxState.blendMode != GX_BM_LOGIC &&

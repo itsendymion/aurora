@@ -95,7 +95,8 @@ struct DrawImmediateData {
   u32 currentPnMtx = 0;
   u32 fogRangeBase = 0;
   // A float's bits: the share of its colour a replay's crossfade takes from the draw (0, none;
-  // read only by shaders with ShaderConfig::fade).
+  // read only by shaders with ShaderConfig::fade). With ShaderConfig::dissolve, the share of its
+  // pixels the draw leaves out (GXSetDissolve).
   u32 fade = 0;
   std::array<u32, MaxIndexAttr> arrayStart{};
 };
@@ -400,6 +401,7 @@ struct GXState {
   bool colorUpdate = true;
   bool alphaUpdate = true;
   bool backdropHint = false; // GXSetBackdropHint: normal alpha 2/3
+  u32 dissolve = 0; // GXSetDissolve: a float's bits
   u8 glowRun = 0; // stacked glows drawn in a row, this draw's included, up to MaxGlowRun (note_glow_stack)
   u8 numChans = 0;
   u8 numIndStages = 0;
@@ -522,7 +524,8 @@ struct ShaderConfig {
   u8 backdropHint : 1 = false; // GXSetBackdropHint: normal alpha 2/3
   u8 psxSnap : 1 = false;   // aurora::gfx::set_psx_mode: vertices snapped to a 240-line grid
   u8 psxAffine : 1 = false; // aurora::gfx::set_psx_mode: texture coordinates without perspective correction
-  u8 pad2 : 6 = 0;
+  u8 dissolve : 1 = false;  // GXSetDissolve: a share of the pixels left out, DrawImmediateData::fade
+  u8 pad2 : 5 = 0;
   std::array<AttrConfig, MaxVtxAttr> attrs;
   std::array<TevSwap, MaxTevSwap> tevSwapTable;
   std::array<TevStage, MaxTevStages> tevStages;

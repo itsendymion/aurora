@@ -1836,6 +1836,23 @@ TEST_F(GXFifoTest, DestroyTlutObj_MarksLoadedSlotNoCacheUntilReloaded) {
   EXPECT_FALSE(slot.no_cache());
 }
 
+TEST_F(GXFifoTest, SetDissolve_KeepsTheShareAndTreatsNoneAsNone) {
+  GXSetDissolve(0.25f);
+  auto bytes = capture_fifo();
+  EXPECT_TRUE(has_aurora_cmd(bytes, GX_AURORA_SET_DISSOLVE));
+  reset_gx_state();
+  decode_fifo(bytes);
+  EXPECT_EQ(gxState().dissolve, std::bit_cast<u32>(0.25f));
+
+  GXSetDissolve(3.0f); // more than all of it is all of it
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(gxState().dissolve, std::bit_cast<u32>(1.0f));
+
+  GXSetDissolve(-0.0f); // its bits aren't 0
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(gxState().dissolve, 0u);
+}
+
 TEST_F(GXFifoTest, DestroyCopyTex_EmitsAuroraDestroyCommand) {
   alignas(32) u8 image[32]{};
 

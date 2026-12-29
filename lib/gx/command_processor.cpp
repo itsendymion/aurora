@@ -749,7 +749,7 @@ static DrawImmediateData resolve_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtx
   auto& state = g_gxState;
   auto& cache = sDrawCache;
 
-  DrawImmediateData immediates{.currentPnMtx = state.currentPnMtx, .fade = sDrawFade};
+  DrawImmediateData immediates{.currentPnMtx = state.currentPnMtx, .fade = sDrawFade != 0 ? sDrawFade : state.dissolve};
   bool floatArrays = false;
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
@@ -1691,6 +1691,17 @@ void handle_aurora(ByteReader& reader) noexcept {
     if (g_gxState.backdropHint != backdrop) {
       g_gxState.backdropHint = backdrop;
       g_gxState.dirty |= DirtyPipeline;
+    }
+  } else if (subCmd == GX_AURORA_SET_DISSOLVE) {
+    // A value that isn't above 0 is none, whatever its bits.
+    const f32 share = std::min(reader.read<f32>(), 1.f);
+    const u32 dissolve = share > 0.f ? std::bit_cast<u32>(share) : 0;
+    if (g_gxState.dissolve != dissolve) {
+      g_gxState.dirty |= DirtyImmediates;
+      if ((g_gxState.dissolve != 0) != (dissolve != 0)) {
+        g_gxState.dirty |= DirtyPipeline;
+      }
+      g_gxState.dissolve = dissolve;
     }
   }
 

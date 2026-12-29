@@ -2016,6 +2016,12 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       fragmentFn += fmt::format("\n    if ({}) {{ discard; }}", discard.expr);
     }
   }
+  if (config.dissolve) {
+    // GXSetDissolve: interleaved gradient noise, spread evenly over any few neighbouring pixels.
+    fragmentFn +=
+        "\n    if (fract(52.9829189 * fract(dot(floor(in.pos.xy), vec2f(0.06711056, 0.00583715)))) < "
+        "bitcast<f32>(imm.fade)) { discard; }";
+  }
   if constexpr (EnableNormalVisualization) {
     fragmentFn += "\n    prev = vec4f(in.nrm, prev.a);";
   }

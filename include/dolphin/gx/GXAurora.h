@@ -147,6 +147,13 @@ extern "C" {
 #define GX_AURORA_SET_BACKDROP_HINT 0x0052
 
 /**
+ * The draws that follow leave out a share of their pixels, by a fixed pattern on the screen, so
+ * that whatever stands behind them shows there. Followed by an f32: 0, all of it is drawn (the
+ * state it starts in), to 1, nothing is.
+ */
+#define GX_AURORA_SET_DISSOLVE 0x0059
+
+/**
  * End the current EFB render pass and go on drawing in a new one that loads it (skies-eternal
  * fork change). Changes nothing drawn; no copy. Ignored while offscreen. A workaround for the
  * Adreno 830's Vulkan driver (Odin 3): in a pass resumed after an EFB copy, draws that blend over
@@ -224,6 +231,14 @@ void GXSetScissorRender(u32 left, u32 top, u32 wd, u32 ht);
  * replayed frames carry it. Off until called.
  */
 void GXSetBackdropHint(u8 backdrop);
+
+/**
+ * Leaves a share of the pixels of the draws that follow out, colour and depth (GX_AURORA_SET_DISSOLVE):
+ * 0 none, 1 all. Something that comes or goes needs no blending with it, and so no order: what is
+ * behind shows in the gaps, drawn before it or after. An additive draw is made fainter instead where
+ * a replay's crossfade is on. Goes through the FIFO, as GXSetBackdropHint does.
+ */
+void GXSetDissolve(f32 share);
 
 /**
  * Ends the current EFB render pass without a copy (GX_AURORA_BREAK_PASS); later draws load

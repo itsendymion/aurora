@@ -228,6 +228,9 @@ std::optional<Command> Reader::next() {
     if (read_bits<u16>(mData + start + 1) == GX_AURORA_SET_BACKDROP_HINT) {
       return passthrough(4);
     }
+    if (read_bits<u16>(mData + start + 1) == GX_AURORA_SET_DISSOLVE) {
+      return passthrough(7);
+    }
     if (read_bits<u16>(mData + start + 1) != GX_AURORA_DRAW_INDEXED) {
       return fail("unsupported Aurora subcommand");
     }
