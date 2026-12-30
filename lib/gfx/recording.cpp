@@ -53,6 +53,7 @@ struct FrameRecorder {
   uint32_t currentRenderPass = UINT32_MAX;
   uint32_t drawCallCount = 0;
   uint32_t mergedDrawCallCount = 0;
+  uint32_t efbPart = 0; // how often resolves and tasks have broken the EFB's pass this frame
   bool inOffscreen = false;
   std::optional<RenderPass> suspendedEfbPass;
   Viewport suspendedEfbViewport;
@@ -67,6 +68,16 @@ struct FrameRecorder {
   uint32_t deferredFrom = 0;    // the first op held back
   bool discardDeferred = false; // discard_deferred_frame
   bool wholeFrame = false;      // aurora_whole_frame: this frame, or the next to begin
+  // The EFB's depth and normals as resolve_pass last copied them, while no draw since has written either.
+  webgpu::TextureWithSampler heldDepth;
+  webgpu::TextureWithSampler heldNormal;
+
+  void drop_held() {
+    if (heldDepth.view || heldNormal.view) {
+      heldDepth = {};
+      heldNormal = {};
+    }
+  }
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> debugGroupStack;
 #endif
@@ -377,8 +388,11 @@ DrawCommand make_draw_command(const T& data) {
   return command;
 }
 
-void push_draw_command(DrawCommand data) {
+void push_draw_command(DrawCommand data, bool writesDepth = true) {
   push_command(CommandType::Draw, Command::Data{.draw = data});
+  if (writesDepth) {
+    g_recorder.drop_held();
+  }
   ++g_recorder.drawCallCount;
 }
 
@@ -436,8 +450,13 @@ OffscreenCacheEntry get_offscreen_textures(uint32_t width, uint32_t height) {
 void enqueue_pass(FramePacket& frame, uint32_t passIndex);
 
 void resume_efb_pass_loading(const RenderPass& prevPass) {
+  // Lettered, so the GPU's times (AURORA_GPU_TIMES) tell the scene from the passes laid over it.
+  if (prevPass.has_content()) {
+    ++g_recorder.efbPart;
+  }
+  const uint32_t part = std::min(g_recorder.efbPart, 25u);
   RenderPass newPass{
-      .label = pass_label("EFB"),
+      .label = pass_label(part == 0 ? "EFB" : fmt::format("EFB {}", static_cast<char>('A' + part))),
       .colorAttachments = prevPass.colorAttachments,
       .colorAttachmentCount = prevPass.colorAttachmentCount,
       .depthStencilView = prevPass.depthStencilView,
@@ -784,7 +803,9 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_passSnapshotPools[frameSlot].used = 0;
   g_recorder.drawCallCount = 0;
   g_recorder.mergedDrawCallCount = 0;
+  g_recorder.efbPart = 0;
   g_recorder.suspendedEfbPass.reset();
+  g_recorder.drop_held();
 
   current_render_passes().emplace_back();
   auto& pass = current_render_passes()[0];
@@ -881,6 +902,7 @@ RecordedFrame end_recording() {
 }
 
 void shutdown_recording() {
+  g_recorder.drop_held();
   for (auto& pool : g_passSnapshotPools) {
     pool = {};
   }
@@ -1010,6 +1032,7 @@ void queue_texture_copy(wgpu::TexelCopyTextureInfo src, wgpu::TexelCopyTextureIn
 
 void begin_color_pass(const ColorPassDescriptor& desc) {
   ZoneScoped;
+  g_recorder.drop_held();
   auto& frame = current_frame_packet();
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     enqueue_pass(frame, g_recorder.currentRenderPass);
@@ -1111,6 +1134,9 @@ PipelineRef pipeline_ref(const clear::PipelineConfig& config) {
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
                        GXPixelFmt sourceFormat) {
+  if (clearDepth) {
+    g_recorder.drop_held(); // (the normals are cleared with it)
+  }
   // Resolve current render pass
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
   prevPass.resolveTarget = std::move(texture);
@@ -1245,7 +1271,8 @@ bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) 
     Log.warn("push_custom_draw: non-zero payload size with null payload");
     return false;
   }
-  if (!find_runtime_draw_type(type)) {
+  const auto drawType = find_runtime_draw_type(type);
+  if (!drawType) {
     Log.warn("push_custom_draw: unregistered draw type {:#x}", type);
     return false;
   }
@@ -1264,6 +1291,9 @@ bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) 
     std::memcpy(draw.payload.data(), payload, payloadSize);
   }
   push_command(CommandType::CustomDraw, Command::Data{.customDraw = draw});
+  if (!drawType->colorOnly) {
+    g_recorder.drop_held();
+  }
   ++g_recorder.drawCallCount;
   return true;
 }
@@ -1341,9 +1371,27 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
       webgpu::g_graphicsConfig.msaaSamples == 1) {
     g_recorder.normalRequested = true;
   }
+  // What was copied before still holds, as long as nothing has written depth or normals since.
+  const bool heldDepth = wantDepth && !g_recorder.inOffscreen && g_recorder.heldDepth.view;
+  const bool heldNormal = wantNormal && !g_recorder.inOffscreen && g_recorder.heldNormal.view;
+  if (heldDepth) {
+    out.depthTexture = g_recorder.heldDepth.texture;
+    out.depth = g_recorder.heldDepth.view;
+  }
+  if (heldNormal) {
+    out.normalTexture = g_recorder.heldNormal.texture;
+    out.normal = g_recorder.heldNormal.view;
+  }
+  if ((heldDepth || heldNormal) && !desc.color && wantDepth == heldDepth && wantNormal == heldNormal) {
+    out.width = width;
+    out.height = height;
+    return true; // no copy, so no break either
+  }
+  wantDepth = wantDepth && !heldDepth;
+  const bool copyNormal = wantNormal && !heldNormal;
   // Requesting no snapshots is a plain pass break (or offscreen close, discarding its output).
-  if (desc.color || wantDepth || wantNormal) {
-    auto& entry = acquire_pass_snapshot(width, height, desc.color, wantDepth, wantNormal);
+  if (desc.color || wantDepth || copyNormal) {
+    auto& entry = acquire_pass_snapshot(width, height, desc.color, wantDepth, copyNormal);
     if (desc.color) {
       prevPass.snapshotColorDst = entry.color.texture;
       out.colorTexture = entry.color.texture;
@@ -1354,11 +1402,17 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
       prevPass.snapshotDepthDst = entry.depth.view;
       out.depthTexture = entry.depth.texture;
       out.depth = entry.depth.view;
+      if (!g_recorder.inOffscreen) {
+        g_recorder.heldDepth = entry.depth;
+      }
     }
-    if (wantNormal) {
+    if (copyNormal) {
       prevPass.snapshotNormalDst = entry.normal.texture;
       out.normalTexture = entry.normal.texture;
       out.normal = entry.normal.view;
+      if (!g_recorder.inOffscreen) {
+        g_recorder.heldNormal = entry.normal;
+      }
     }
   }
   out.width = width;
@@ -1377,6 +1431,17 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
   resume_efb_pass_loading(prevPass);
   return true;
+}
+
+wgpu::TextureView scene_color_view(uint32_t& width, uint32_t& height) {
+  width = height = 0;
+  if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX || g_recorder.inOffscreen) {
+    return nullptr;
+  }
+  const auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+  width = pass.colorAttachments[SceneColorAttachmentIndex].size.width;
+  height = pass.colorAttachments[SceneColorAttachmentIndex].size.height;
+  return pass.copySourceView;
 }
 
 bool push_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSize) {
@@ -1432,7 +1497,7 @@ bool push_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSi
 
 template <>
 void push_draw_command(gx::DrawData data) {
-  push_draw_command(make_draw_command<gx::render>(data));
+  push_draw_command(make_draw_command<gx::render>(data), data.writesDepth);
 }
 
 #ifdef AURORA_ENABLE_RMLUI

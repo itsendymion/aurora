@@ -721,7 +721,8 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
   if (!use_replacement(gfx::texture_replacement::find_pointer_replacement(obj), handle, replacementId)) {
     keys = hash_texture_source(src, &srcTlut, gfx::texture_replacement::should_build_source_key());
     if (keys->sourceKey.has_value()) {
-      use_replacement(gfx::texture_replacement::find_source_replacement(src, *keys->sourceKey), handle, replacementId);
+      use_replacement(gfx::texture_replacement::find_source_replacement(src, *keys->sourceKey, &srcTlut), handle,
+                      replacementId);
     }
   }
   if (!handle) {

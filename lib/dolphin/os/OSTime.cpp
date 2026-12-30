@@ -6,6 +6,17 @@
 #include <aurora/time.hpp>
 #include <dolphin/os.h>
 
+// Whether local time comes from the C++20 time zone database (zoned_time, current_zone) or from the C library:
+// - Apple's libc++ currently ships <chrono> with that database disabled (_LIBCPP_HAS_TIME_ZONE_DATABASE == 0).
+// - On Windows, Microsoft's reads it through the system's icu.dll, and current_zone() throws where that is missing
+//   (before Windows 10 1903) or a stub, as in Wine and what is built on it. Nothing here catches that, so asking for
+//   the date ended the program. localtime_s and mktime need neither.
+#if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L && !defined(_WIN32)
+#define AURORA_HAS_TIME_ZONES 1
+#else
+#define AURORA_HAS_TIME_ZONES 0
+#endif
+
 namespace chrono = std::chrono;
 using namespace std::literals::chrono_literals;
 
@@ -20,11 +31,9 @@ std::once_flag s_gameEpochOnce;
 OSTime s_gameEpochOffset;
 
 LocalTime system_time_to_local_time(SystemTime time) {
-#if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
+#if AURORA_HAS_TIME_ZONES
   return chrono::zoned_time(chrono::current_zone(), time).get_local_time();
 #else
-  // Apple libc++ currently ships <chrono> with the C++20 timezone database API disabled
-  // (_LIBCPP_HAS_TIME_ZONE_DATABASE == 0), so zoned_time/current_zone are unavailable there.
   const auto wholeSeconds = chrono::floor<chrono::seconds>(time);
   const auto fractionalSeconds = chrono::duration_cast<SystemDuration>(time - wholeSeconds);
   const std::time_t wallClock = chrono::system_clock::to_time_t(time);
@@ -49,11 +58,9 @@ LocalTime system_time_to_local_time(SystemTime time) {
 }
 
 SystemTime local_time_to_system_time(LocalTime time) {
-#if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
+#if AURORA_HAS_TIME_ZONES
   return chrono::zoned_time(chrono::current_zone(), time).get_sys_time();
 #else
-  // Apple libc++ currently ships <chrono> with the C++20 timezone database API disabled
-  // (_LIBCPP_HAS_TIME_ZONE_DATABASE == 0), so zoned_time/current_zone are unavailable there.
   const auto& localDays = chrono::floor<chrono::days>(time);
   const chrono::year_month_day ymd{localDays};
   const chrono::hh_mm_ss hms{chrono::floor<chrono::microseconds>(time - localDays)};

@@ -25,6 +25,8 @@
 #include <atomic>
 #include <vector>
 
+#include <fmt/format.h>
+#include <magic_enum.hpp>
 #include <tracy/Tracy.hpp>
 
 namespace aurora::gfx {
@@ -236,6 +238,37 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
 #endif
 }
 
+// AURORA_PASS_LOG=N: every Nth frame's passes and encoder tasks in order, with what each loads, draws and copies. A tiled GPU
+// saves and loads all of a pass's attachments at its ends, which its timestamps leave out.
+bool pass_logged(const FramePacket& frame) {
+  static const int every = [] {
+    const char* env = std::getenv("AURORA_PASS_LOG");
+    return env != nullptr ? std::atoi(env) : 0;
+  }();
+  return every > 0 && frame.frameId % static_cast<uint64_t>(every) == 0;
+}
+
+void log_pass(const FramePacket& frame, const RenderPass& pass, uint32_t passIndex) {
+  uint32_t draws = 0;
+  uint32_t customDraws = 0;
+  for (const auto& cmd : pass.commands) {
+    draws += cmd.type == CommandType::Draw;
+    customDraws += cmd.type == CommandType::CustomDraw;
+  }
+  std::string attachments;
+  for (uint32_t i = 0; i < pass.colorAttachmentCount; ++i) {
+    attachments += fmt::format(" {}:{}", magic_enum::enum_name(pass.colorAttachments[i].format),
+                               pass.colorAttachments[i].clear ? "clear" : "load");
+  }
+  const auto& size = pass.colorAttachments[SceneColorAttachmentIndex].size;
+  const char* depth = !pass.hasDepth ? "none" : pass.clearDepth ? "clear" : "load";
+  Log.info("frame {} pass {} {}: {}x{}{} depth:{}, {} draws, {} custom draws{}{}{}{}{}{}", frame.frameId, passIndex,
+           pass.label, size.width, size.height, attachments, depth, draws, customDraws,
+           pass.snapshotColorDst ? ", copies color" : "", pass.snapshotDepthDst ? ", copies depth" : "",
+           pass.snapshotNormalDst ? ", copies normals" : "", pass.resolveTarget ? ", resolves" : "",
+           pass.discardable ? ", left out" : "", pass.captureDepthSnapshot ? ", last" : "");
+}
+
 void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
   ZoneScoped;
   if (!passInfo.sealed) {
@@ -245,6 +278,8 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   for (const auto& conv : passInfo.paletteConvs) {
     tex_palette_conv::run(cmd, conv);
   }
+  if (pass_logged(frame))
+    UNLIKELY { log_pass(frame, passInfo, passIndex); }
   if (passInfo.discardable) {
     // This pass has no effect and can be safely discarded (e.g. an empty EFB segment between two back-to-back pass
     // breaks, or an unresolved offscreen pass).
@@ -473,6 +508,8 @@ void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op)
     break;
   case FrameOpType::EncoderTask:
     if (op.encoderTask != nullptr) {
+      if (pass_logged(frame))
+        UNLIKELY { Log.info("frame {} encoder task {:#x}", frame.frameId, op.encoderTask->type); }
       execute_encoder_task(cmd, frame, *op.encoderTask);
     }
     break;

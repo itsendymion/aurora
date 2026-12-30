@@ -2,7 +2,10 @@
 #include "gfx/texture_replacement.hpp"
 
 #include <aurora/texture.hpp>
+#include <dolphin/gx.h>
+#include <fmt/format.h>
 #include <gtest/gtest.h>
+#include <xxhash.h>
 
 #include <atomic>
 #include <algorithm>
@@ -198,6 +201,81 @@ template <typename T>
 void write_u32(std::vector<uint8_t>& bytes, size_t offset, T value) {
   const uint32_t word = static_cast<uint32_t>(value);
   std::memcpy(bytes.data() + offset, &word, sizeof(word));
+}
+
+// A 16x8 C4 texture is 64 bytes: such a name hashes the 32-byte palette and the first half of the texels.
+TEST_F(ReplacementStreamingTest, MatchesANameThatHashesThePaletteWithTheTexels) {
+  std::array<uint8_t, 64> texels{};
+  std::array<uint8_t, 32> palette{};
+  for (size_t i = 0; i < texels.size(); ++i) {
+    texels[i] = static_cast<uint8_t>(i * 7 + 1);
+  }
+  for (size_t i = 0; i < palette.size(); ++i) {
+    palette[i] = static_cast<uint8_t>(0x80 + i);
+  }
+  std::array<uint8_t, 64> image{};
+  std::copy(palette.begin(), palette.end(), image.begin());
+  std::copy_n(texels.begin(), 32, image.begin() + 32);
+
+  GXTexObj_ obj{};
+  GXInitTexObjCI(reinterpret_cast<GXTexObj*>(&obj), texels.data(), 16, 8, GX_TF_C4, GX_CLAMP, GX_CLAMP, GX_FALSE,
+                 GX_TLUT0);
+  GXTlutObj_ tlut{};
+  GXInitTlutObj(reinterpret_cast<GXTlutObj*>(&tlut), palette.data(), GX_TL_RGB5A3, 16);
+
+  RecordingSource source;
+  testing::set_workers_paused(true);
+  EXPECT_FALSE(has_replacement(obj, tlut));
+
+  const auto name = fmt::format("tex1_16x8_m_{:016x}_8.dds", XXH64(image.data(), image.size(), 0));
+  const auto prefixed =
+      texture::register_virtual_replacement(name, {.read = &RecordingSource::read, .userData = &source});
+  ASSERT_NE(prefixed.id, 0u);
+  EXPECT_TRUE(has_replacement(obj, tlut));
+
+  // Another palette is another texture.
+  auto otherPalette = palette;
+  otherPalette[3] ^= 0xff;
+  GXTlutObj_ otherTlut{};
+  GXInitTlutObj(reinterpret_cast<GXTlutObj*>(&otherTlut), otherPalette.data(), GX_TL_RGB5A3, 16);
+  EXPECT_FALSE(has_replacement(obj, otherTlut));
+
+  // A name with the right hashes goes first.
+  const texture::TextureSourceKey rightKey{
+      .textureHash = XXH64(texels.data(), texels.size(), 0),
+      .tlutHash = XXH64(palette.data(), palette.size(), 0),
+      .width = 16,
+      .height = 8,
+      .format = GX_TF_C4,
+      .hasTlut = true,
+  };
+  const auto viaPrefixed = find_source_replacement(obj, rightKey, &tlut);
+  ASSERT_TRUE(viaPrefixed.has_value());
+  EXPECT_EQ(viaPrefixed->id, prefixed.id);
+  EXPECT_FALSE(find_source_replacement(obj, rightKey).has_value());
+  const auto rightName = fmt::format("tex1_16x8_{:016x}_{:016x}_8.dds", rightKey.textureHash, rightKey.tlutHash);
+  const auto right =
+      texture::register_virtual_replacement(rightName, {.read = &RecordingSource::read, .userData = &source});
+  const auto viaRight = find_source_replacement(obj, rightKey, &tlut);
+  ASSERT_TRUE(viaRight.has_value());
+  EXPECT_EQ(viaRight->id, right.id);
+
+  const std::array registrations{prefixed, right};
+  texture::unregister_replacements(registrations);
+}
+
+TEST(ReplacementNameTest, TakesTheArbMarkWithAPaletteHash) {
+  const auto key = texture::parse_replacement_filename("tex1_64x32_m_00000000000000ab_00000000000000cd_8_arb.dds");
+  ASSERT_TRUE(key.has_value());
+  EXPECT_EQ(key->textureHash, 0xabu);
+  EXPECT_EQ(key->tlutHash, 0xcdu);
+  EXPECT_EQ(key->format, 8u);
+  EXPECT_TRUE(key->hasTlut);
+
+  const auto plain = texture::parse_replacement_filename("tex1_64x32_00000000000000ab_14_arb.dds");
+  ASSERT_TRUE(plain.has_value());
+  EXPECT_EQ(plain->format, 14u);
+  EXPECT_FALSE(plain->hasTlut);
 }
 
 TEST(DdsMipTailTest, SlicesTheSameTailAsFullDecode) {

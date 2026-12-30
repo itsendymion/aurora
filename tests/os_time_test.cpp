@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <ctime>
 
 namespace {
 
@@ -57,6 +58,24 @@ TEST(OSTimeTest, CalendarConversionRoundTripsLocalTime) {
   EXPECT_EQ(output.msec, input.msec);
   EXPECT_EQ(output.usec, input.usec);
   EXPECT_EQ(output.yday, 59);
+}
+
+// The C library's local time is the one the rest of the system shows, in winter and in summer.
+TEST(OSTimeTest, CalendarTimeIsTheSystemsLocalTime) {
+  constexpr std::time_t gcnEpoch = 946684800;
+  for (const std::time_t when : {std::time_t{1705320000}, std::time_t{1721044800}}) { // 2024-01-15, 2024-07-15, 12:00 UTC
+    const std::tm expected = *std::localtime(&when);
+    OSCalendarTime actual{};
+    OSTicksToCalendarTime(OSSecondsToTicks(static_cast<OSTime>(when - gcnEpoch)), &actual);
+
+    EXPECT_EQ(actual.year, expected.tm_year + 1900);
+    EXPECT_EQ(actual.mon, expected.tm_mon);
+    EXPECT_EQ(actual.mday, expected.tm_mday);
+    EXPECT_EQ(actual.hour, expected.tm_hour);
+    EXPECT_EQ(actual.min, expected.tm_min);
+    EXPECT_EQ(actual.wday, expected.tm_wday);
+    EXPECT_EQ(actual.yday, expected.tm_yday);
+  }
 }
 
 TEST_F(GameOSTimeTest, StopsWhilePausedAndRespectsScale) {

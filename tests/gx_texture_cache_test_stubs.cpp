@@ -123,7 +123,7 @@ std::optional<ReplacementResult> find_pointer_replacement(const GXTexObj_& obj) 
 bool should_build_source_key() noexcept { return s_sourceKey.has_value(); }
 
 std::optional<ReplacementResult> find_source_replacement(const GXTexObj_& obj,
-                                                         const aurora::texture::TextureSourceKey& sourceKey) noexcept {
+                                                         const aurora::texture::TextureSourceKey& sourceKey, const GXTlutObj_*) noexcept {
   return s_sourceKey.has_value() && sourceKey == *s_sourceKey
              ? std::optional{ReplacementResult{.handle = s_sourceReplacement, .id = s_sourceReplacementId}}
              : std::nullopt;

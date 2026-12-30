@@ -143,6 +143,9 @@ uint64_t s_replacementCacheBytes = 0;
 uint64_t s_nextRegistrationId = 1;
 uint64_t s_nextSequence = 1;
 uint32_t s_sourceEntryCount = 0;
+// Whether any name registered since the last clear is a paletted texture's without a palette hash
+// (palette_prefixed_key).
+bool s_hasPalettePrefixedKeys = false;
 
 std::mutex s_jobMutex;
 std::condition_variable s_jobCv;
@@ -324,6 +327,11 @@ uint32_t texture_base_level_size(const GXTexObj_& obj) noexcept {
   }
 }
 
+bool is_palette_prefixed_key(const ReplacementKey& key) noexcept {
+  const auto* source = std::get_if<TextureSourceKey>(&key);
+  return source != nullptr && !source->hasTlut && gx::is_palette_format(source->format);
+}
+
 ArrayRef<uint8_t> tlut_bytes(const GXTlutObj_& tlut) noexcept {
   return {static_cast<const uint8_t*>(tlut.data), static_cast<size_t>(tlut.numEntries) * sizeof(uint16_t)};
 }
@@ -425,6 +433,43 @@ TextureSourceKey build_source_key(const GXTexObj_& obj, const GXTlutObj_& tlut) 
     key.tlutHash = compute_referenced_tlut_hash(obj, tlut_bytes(tlut)).value_or(0);
   }
   return key;
+}
+
+// Some packs (Shoopkid's Skies of Arcadia Legends pack, v0.3.1) name a paletted texture from its
+// file image without skipping the palette stored in front of the texels: the name's hash covers the
+// palette and then the texels, cut at the texels' size, and it has no palette hash. This is the
+// key such a name parses to, for the palette the texture is drawn with.
+std::optional<TextureSourceKey> palette_prefixed_key(const TextureSourceKey& key, const GXTexObj_& obj,
+                                                     const GXTlutObj_* tlut) noexcept {
+  if (!key.hasTlut || tlut == nullptr || tlut->data == nullptr || !obj.has_data()) {
+    return std::nullopt;
+  }
+  size_t paletteSize = 0;
+  switch (key.format) {
+  case GX_TF_C4:
+    paletteSize = 16 * sizeof(uint16_t);
+    break;
+  case GX_TF_C8:
+    paletteSize = 256 * sizeof(uint16_t);
+    break;
+  default:
+    return std::nullopt;
+  }
+  const auto palette = tlut_bytes(*tlut);
+  const size_t textureSize = texture_base_level_size(obj);
+  if (textureSize == 0 || palette.size() < paletteSize) {
+    return std::nullopt;
+  }
+
+  ByteBuffer image{textureSize};
+  const size_t fromPalette = std::min(paletteSize, textureSize);
+  std::memcpy(image.data(), palette.data(), fromPalette);
+  std::memcpy(image.data() + fromPalette, obj.data, textureSize - fromPalette);
+  auto prefixed = key;
+  prefixed.textureHash = XXH64(image.data(), textureSize, 0);
+  prefixed.tlutHash = 0;
+  prefixed.hasTlut = false;
+  return prefixed;
 }
 
 std::string format_replacement_filename(const TextureSourceKey& key) {
@@ -1167,7 +1212,8 @@ ReplacementEntry* find_entry_locked(const ReplacementKey& key, uint64_t id) noex
   return entry == it->second.end() ? nullptr : &*entry;
 }
 
-std::optional<ReplacementKey> find_source_replacement_key_locked(const TextureSourceKey& key) noexcept {
+std::optional<ReplacementKey> find_source_replacement_key_locked(const TextureSourceKey& key, const GXTexObj_& obj,
+                                                                 const GXTlutObj_* tlut) noexcept {
   ReplacementKey exactKey{key};
   if (s_entriesByKey.contains(exactKey)) {
     return exactKey;
@@ -1179,6 +1225,14 @@ std::optional<ReplacementKey> find_source_replacement_key_locked(const TextureSo
     ReplacementKey tlutWildcardKey{tlutWildcard};
     if (s_entriesByKey.contains(tlutWildcardKey)) {
       return tlutWildcardKey;
+    }
+    if (s_hasPalettePrefixedKeys) {
+      if (const auto prefixed = palette_prefixed_key(key, obj, tlut)) {
+        ReplacementKey prefixedKey{*prefixed};
+        if (s_entriesByKey.contains(prefixedKey)) {
+          return prefixedKey;
+        }
+      }
     }
   }
 
@@ -1419,6 +1473,7 @@ void clear_replacement_runtime_state_locked(std::vector<std::shared_ptr<VirtualR
   s_replacementLru.clear();
   s_replacementCacheBytes = 0;
   s_sourceEntryCount = 0;
+  s_hasPalettePrefixedKeys = false;
 }
 
 bool is_source_key(const ReplacementKey& key) noexcept { return std::holds_alternative<TextureSourceKey>(key); }
@@ -1442,6 +1497,7 @@ ReplacementRegistration register_file_replacement(TextureSourceKey key, std::fil
       .path = std::move(path),
   });
   ++s_sourceEntryCount;
+  s_hasPalettePrefixedKeys |= is_palette_prefixed_key(replacementKey);
   const auto snapshot = snapshot_entry(replacementKey, entries.back());
   queue_thumbnail_load(snapshot);
   erase_cache_locked(replacementKey);
@@ -1460,7 +1516,11 @@ std::optional<TextureSourceKey> parse_replacement_filename(std::string_view file
     return std::nullopt;
   }
 
-  const std::string_view stem = filename.substr(0, dot);
+  std::string_view stem = filename.substr(0, dot);
+  // Dolphin's mark for mips drawn by hand; it is not part of the key.
+  if (constexpr std::string_view arb = "_arb"; stem.ends_with(arb)) {
+    stem.remove_suffix(arb.size());
+  }
   constexpr std::string_view prefix = "tex1_";
   if (!stem.starts_with(prefix)) {
     return std::nullopt;
@@ -1493,7 +1553,7 @@ std::optional<TextureSourceKey> parse_replacement_filename(std::string_view file
     ++index;
   }
 
-  size_t remaining = partCount - index;
+  const size_t remaining = partCount - index;
   if (remaining != 2 && remaining != 3) {
     return std::nullopt;
   }
@@ -1509,12 +1569,7 @@ std::optional<TextureSourceKey> parse_replacement_filename(std::string_view file
     textureHash = *parsedTex;
   }
 
-  auto formatPart = parts[partCount - 1];
-  if (formatPart == "arb") {
-    formatPart = parts[partCount - 2];
-    remaining -= 1;
-  }
-  const auto format = parse_u32(formatPart);
+  const auto format = parse_u32(parts[partCount - 1]);
   if (!format.has_value()) {
     return std::nullopt;
   }
@@ -1574,6 +1629,7 @@ ReplacementRegistration register_replacement(ReplacementKey key, RawTextureRepla
   });
   if (is_source_key(key)) {
     ++s_sourceEntryCount;
+    s_hasPalettePrefixedKeys |= is_palette_prefixed_key(key);
   }
   erase_cache_locked(key);
   gx::clear_static_texture_cache();
@@ -1684,6 +1740,7 @@ ReplacementRegistration register_virtual_replacement(std::string_view path, Virt
       .virtualReadState = std::make_shared<VirtualReadState>(),
   });
   ++s_sourceEntryCount;
+  s_hasPalettePrefixedKeys |= is_palette_prefixed_key(replacementKey);
   const auto snapshot = snapshot_entry(replacementKey, entries.back());
   queue_thumbnail_load(snapshot);
   erase_cache_locked(replacementKey);
@@ -1896,8 +1953,9 @@ StreamingStats process_streaming() noexcept {
 }
 
 std::optional<ReplacementResult> find_source_replacement_locked(const GXTexObj_& obj,
-                                                                const TextureSourceKey& sourceKey) noexcept {
-  const auto replacementKey = find_source_replacement_key_locked(sourceKey);
+                                                                const TextureSourceKey& sourceKey,
+                                                                const GXTlutObj_* tlut) noexcept {
+  const auto replacementKey = find_source_replacement_key_locked(sourceKey, obj, tlut);
   if (!replacementKey.has_value()) {
     const bool alwaysReportMissingKey = false; // Enable for debugging
     if (g_config.allowTextureDumps || alwaysReportMissingKey) {
@@ -1924,13 +1982,14 @@ std::optional<ReplacementResult> find_pointer_replacement(const GXTexObj_& obj) 
 }
 
 std::optional<ReplacementResult> find_source_replacement(const GXTexObj_& obj,
-                                                         const TextureSourceKey& sourceKey) noexcept {
+                                                         const TextureSourceKey& sourceKey,
+                                                         const GXTlutObj_* tlut) noexcept {
   ZoneScoped;
   std::lock_guard lk(s_registryMutex);
   if (s_sourceEntryCount == 0 && !g_config.allowTextureDumps) {
     return std::nullopt;
   }
-  return find_source_replacement_locked(obj, sourceKey);
+  return find_source_replacement_locked(obj, sourceKey, tlut);
 }
 
 bool should_build_source_key() noexcept {
@@ -1955,7 +2014,7 @@ bool has_replacement(const GXTexObj_& obj) noexcept {
     return false;
   }
 
-  return find_source_replacement_key_locked(build_source_key(obj)).has_value();
+  return find_source_replacement_key_locked(build_source_key(obj), obj, get_loaded_tlut(obj)).has_value();
 }
 
 bool has_replacement(const GXTexObj_& obj, const GXTlutObj_& tlut) noexcept {
@@ -1975,7 +2034,7 @@ bool has_replacement(const GXTexObj_& obj, const GXTlutObj_& tlut) noexcept {
     return false;
   }
 
-  return find_source_replacement_key_locked(build_source_key(obj, tlut)).has_value();
+  return find_source_replacement_key_locked(build_source_key(obj, tlut), obj, &tlut).has_value();
 }
 
 bool replacement_loaded(const GXTexObj_& obj, const GXTlutObj_* tlut) noexcept {
@@ -1992,7 +2051,8 @@ bool replacement_loaded(const GXTexObj_& obj, const GXTlutObj_* tlut) noexcept {
     }
   }
   if (!key.has_value() && s_sourceEntryCount != 0) {
-    key = find_source_replacement_key_locked(tlut != nullptr ? build_source_key(obj, *tlut) : build_source_key(obj));
+    key = find_source_replacement_key_locked(tlut != nullptr ? build_source_key(obj, *tlut) : build_source_key(obj), obj,
+                                             tlut != nullptr ? tlut : get_loaded_tlut(obj));
   }
   if (!key.has_value()) {
     return false;

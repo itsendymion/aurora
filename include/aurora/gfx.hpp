@@ -67,6 +67,8 @@ struct DrawTypeDescriptor {
   const char* label = nullptr;
   DrawCallback draw = nullptr;
   void* userdata = nullptr;
+  /// The draw writes neither depth nor normals: those snapshotted before it still hold after it (resolve_pass).
+  bool colorOnly = false;
 };
 
 wgpu::Device device() noexcept;
@@ -173,13 +175,21 @@ struct ResolvedTargets {
 /// discarding its output). Depth is left null when unsupported by the device.
 /// Returns false (with a warning) outside an active render pass. Scene pipelines
 /// must rebuild based on layout.key, which can change at runtime.
-/// 
+/// On the EFB, depth and normals already snapshotted this frame are handed out again while nothing
+/// but draws that write neither (colorOnly ones, DrawTypeDescriptor, and GX draws with depth writes off)
+/// has come since; if that is all that was asked for, the pass goes on unbroken.
+///
 /// **Normals:**
 /// The first resolve with normals will enable the normal attachment at the start
 /// of the next frame and stay enabled until shutdown. Before the normal buffer
 /// gets enabled, the resolved normal buffer will be null. Resolved normals will
 /// also be null in offscreen passes and when unsupported by the device.
 bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out);
+
+/// The EFB's own colour, for the encoder task pushed next to sample: what the draws so far
+/// have left there, with no copy made. Only inside that task does it hold it, since the pass after the
+/// task draws on. Null, with its size 0, outside an active EFB pass.
+wgpu::TextureView scene_color_view(uint32_t& width, uint32_t& height);
 
 /// Opens an offscreen render pass (GXCreateFrameBuffer semantics): cleared
 /// single-sample color+depth at (width, height) with full-target

@@ -17,6 +17,7 @@ const wgpu::Buffer& staging_buffer(size_t slot);
 struct RegisteredDrawType {
   DrawCallback draw = nullptr;
   void* userdata = nullptr;
+  bool colorOnly = false;
 };
 
 struct RegisteredEncoderTaskType {

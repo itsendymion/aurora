@@ -892,6 +892,7 @@ static void emit_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, DrawImmed
       .indexCount = numIndices,
       .instanceCount = instanceCount,
       .dstAlpha = state.dstAlpha,
+      .writesDepth = cache.config.depthCompare && cache.config.depthUpdate,
   });
 }
 

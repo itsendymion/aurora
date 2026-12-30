@@ -60,6 +60,7 @@ struct RuntimeDrawType {
   std::string label;
   DrawCallback draw = nullptr;
   void* userdata = nullptr;
+  bool colorOnly = false;
   uint32_t generation = 1;
 };
 
@@ -253,7 +254,7 @@ std::optional<RegisteredDrawType> find_runtime_draw_type(DrawTypeId id) {
   if (slot == nullptr) {
     return std::nullopt;
   }
-  return RegisteredDrawType{.draw = slot->draw, .userdata = slot->userdata};
+  return RegisteredDrawType{.draw = slot->draw, .userdata = slot->userdata, .colorOnly = slot->colorOnly};
 }
 
 std::optional<RegisteredEncoderTaskType> find_runtime_encoder_task_type(EncoderTaskId id) {
@@ -326,6 +327,7 @@ DrawTypeId register_draw_type(const DrawTypeDescriptor& desc) {
   slot.label = desc.label != nullptr ? desc.label : "";
   slot.draw = desc.draw;
   slot.userdata = desc.userdata;
+  slot.colorOnly = desc.colorOnly;
   return make_draw_type_id(idx, slot.generation);
 }
 

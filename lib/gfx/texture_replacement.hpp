@@ -19,8 +19,10 @@ struct StreamingStats {
 void shutdown() noexcept;
 StreamingStats process_streaming() noexcept;
 std::optional<ReplacementResult> find_pointer_replacement(const GXTexObj_& obj) noexcept;
+// tlut: the palette a paletted texture is drawn with, for names that hash it with the texels.
 std::optional<ReplacementResult> find_source_replacement(const GXTexObj_& obj,
-                                                         const texture::TextureSourceKey& sourceKey) noexcept;
+                                                         const texture::TextureSourceKey& sourceKey,
+                                                         const GXTlutObj_* tlut = nullptr) noexcept;
 bool should_build_source_key() noexcept;
 bool has_replacement(const GXTexObj_& obj) noexcept;
 bool has_replacement(const GXTexObj_& obj, const GXTlutObj_& tlut) noexcept;

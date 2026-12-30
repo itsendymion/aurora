@@ -15,6 +15,7 @@ struct DrawData {
   uint32_t indexCount;
   uint32_t instanceCount;
   uint32_t dstAlpha;
+  bool writesDepth; // and normals with it (build_pipeline); else what resolve_pass copied of them still holds
 };
 
 constexpr uint32_t GXPipelineConfigVersion = 13;
