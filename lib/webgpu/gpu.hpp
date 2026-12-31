@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 
 struct SDL_Window;
 
@@ -64,6 +65,9 @@ extern bool g_dualSourceBlendingSupported;
 
 bool initialize(AuroraBackend backend, bool allowCpu);
 void shutdown();
+// Shutdown only: waits, at most a second, until pending() says that no buffer map is under way. A buffer released with its
+// map pending races Dawn's completion on Metal's thread, which can't take a reference to it any more and aborts.
+void wait_for_maps(const std::function<bool()>& pending);
 // Whether g_surface exists and, on Android, was made from the window's surface of now. Hold a window::SurfaceLock for
 // the answer to stay true.
 bool is_surface_current() noexcept;

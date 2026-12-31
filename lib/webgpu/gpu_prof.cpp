@@ -452,9 +452,16 @@ void initialize() {
 }
 
 void shutdown() {
+  wait_for_maps([] {
+    return std::ranges::any_of(
+        g_slots, [](const auto& slot) { return slot.state.load(std::memory_order_acquire) == SlotState::InFlight; });
+  });
   g_querySet = {};
   g_resolveBuffer = {};
   for (auto& slot : g_slots) {
+    if (slot.readback) {
+      slot.readback.Unmap(); // a map still pending ends while the buffer is held
+    }
     slot.readback = {};
     slot.events.clear();
     slot.passCount = 0;

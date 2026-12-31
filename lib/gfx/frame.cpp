@@ -562,7 +562,17 @@ void shutdown() {
   g_resources.uniformBuffer = {};
   g_resources.indexBuffer = {};
   g_resources.storageBuffer = {};
-  g_stagingBuffers.fill({});
+  webgpu::wait_for_maps([] {
+    return std::ranges::any_of(g_mappingStates, [](const auto& state) {
+      return state.load(std::memory_order_acquire) == BufferMapState::Mapping;
+    });
+  });
+  for (auto& buffer : g_stagingBuffers) {
+    if (buffer) {
+      buffer.Unmap(); // a map still pending ends while the buffer is held
+    }
+    buffer = {};
+  }
   for (auto& packet : g_framePackets) {
     packet = {};
   }

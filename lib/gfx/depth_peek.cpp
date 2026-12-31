@@ -315,6 +315,15 @@ void initialize() {
 }
 
 void shutdown() {
+  webgpu::wait_for_maps([] {
+    std::lock_guard lock{g_mutex};
+    return std::ranges::any_of(g_slots, [](const Slot& slot) { return slot.state == SlotState::MapPending; });
+  });
+  for (auto& slot : g_slots) {
+    if (slot.readbackBuffer) {
+      slot.readbackBuffer.Unmap(); // a map still pending ends while the buffer is held
+    }
+  }
   testing::reset();
   g_pipeline = {};
   g_bindGroupLayout = {};

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -1129,6 +1131,20 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height, true);
   g_initialized = true;
   return true;
+}
+
+void wait_for_maps(const std::function<bool()>& pending) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+  while (pending()) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      Log.warn("A buffer map is still pending at shutdown");
+      return;
+    }
+    if (g_instance) {
+      g_instance.ProcessEvents();
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds{100});
+  }
 }
 
 void shutdown() {
