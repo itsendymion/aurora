@@ -1566,7 +1566,11 @@ Range push_storage(const uint8_t* data, size_t length) {
   if (!check_recording("push_storage")) {
     return {};
   }
-  return push(current_frame_packet().storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
+  // The buffer is bound whole and its ranges are read by their place in it, so none needs the
+  // alignment of a binding (256 bytes on Metal, where every draw's 64-byte row took as much and
+  // a busy picture of 16,000 draws filled the buffer).
+  constexpr size_t StorageAlignment = 16;
+  return push(current_frame_packet().storage, data, length, StorageAlignment);
 }
 
 Range push_texture_data(const uint8_t* data, u32 bytesPerRow, u32 rowsPerImage) {

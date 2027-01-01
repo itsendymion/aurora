@@ -132,7 +132,7 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   }
   AURORA_ASSERT(window::initialize(), "Error initializing window");
 
-  g_sdlCustomEventsStart = SDL_RegisterEvents(2);
+  g_sdlCustomEventsStart = SDL_RegisterEvents(static_cast<int>(window::CustomEvent::End));
   AURORA_ASSERT(g_sdlCustomEventsStart, "Failed to allocate user events: {}", SDL_GetError());
   AURORA_ASSERT(window::initialize_event_watch(), "Error initializing SDL event watch");
 

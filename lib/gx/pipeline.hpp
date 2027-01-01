@@ -14,9 +14,13 @@ struct DrawData {
   uint32_t vtxCount;
   uint32_t indexCount;
   uint32_t instanceCount;
+  uint32_t tableRow; // where the draw's row stands in the storage buffer, in words; 0 none (draw_table)
   uint32_t dstAlpha;
   bool writesDepth; // and normals with it (build_pipeline); else what resolve_pass copied of them still holds
 };
+
+// What the pass holds as immediates is not known to be a table draw's: its next sets them.
+void forget_immediates() noexcept;
 
 constexpr uint32_t GXPipelineConfigVersion = 13;
 struct PipelineConfig {

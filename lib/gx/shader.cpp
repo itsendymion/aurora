@@ -1287,9 +1287,9 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
 
   if (config.lineMode == 0) {
     vtxXfrAttrsPre += fmt::format(
-        "\n    let mv_pos = vec4f({}, 1.0) * ubuf.postex_mtx[in_pnmtxidx];"
+        "\n    let mv_pos = vec4f({}, 1.0) * {};"
         "\n    out.pos = vec4f(mv_pos, 1.0) * ubuf.proj;",
-        vtx_attr(config, GX_VA_POS));
+        vtx_attr(config, GX_VA_POS), info.small ? "ubuf.pos_mtx" : "ubuf.postex_mtx[in_pnmtxidx]");
     if (config.psxSnap) {
       // aurora::gfx::set_psx_mode: the vertex lands on a pixel of a 240-line screen (the
       // PlayStation's GTE gave whole-pixel screen coordinates), so geometry jitters and
@@ -1331,9 +1331,9 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
         "\n    out.pos = vec4f(clip_base.xy + offset_ndc * clip_base.w, clip_base.zw);";
   }
   vtxXfrAttrsPre += fmt::format(
-      "\n    let nrm_tmp = vec4f({}, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
+      "\n    let nrm_tmp = vec4f({}, 0.0) * {};"
       "\n    let mv_nrm = select(nrm_tmp, normalize(nrm_tmp), dot(nrm_tmp, nrm_tmp) > 1e-10);",
-      vtx_attr(config, GX_VA_NRM));
+      vtx_attr(config, GX_VA_NRM), info.small ? "ubuf.nrm_mtx" : "ubuf.nrm_mtx[in_pnmtxidx]");
   if constexpr (EnableNormalVisualization) {
     vtxOutAttrs += fmt::format("\n    @location({}) nrm: vec3f,", vtxOutIdx++);
     vtxXfrAttrsPre += "\n    out.nrm = mv_nrm;";
@@ -1351,8 +1351,17 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   }
 
   uniBufAttrs += "\n    proj: mat4x4f,";
-  uniBufAttrs += fmt::format("\n    postex_mtx: array<mat3x4f, {}>,", MaxPnMtx + MaxTexMtx);
-  uniBufAttrs += fmt::format("\n    nrm_mtx: array<mat3x4f, {}>,", MaxPnMtx);
+  if (info.small) {
+    uniBufAttrs += "\n    pos_mtx: mat3x4f,\n    nrm_mtx: mat3x4f,";
+    for (size_t i = 0; i < info.texMtx.size(); ++i) {
+      if (info.texMtx[i] != 0xFF) {
+        uniBufAttrs += fmt::format("\n    tc_mtx{}: mat3x4f,", i);
+      }
+    }
+  } else {
+    uniBufAttrs += fmt::format("\n    postex_mtx: array<mat3x4f, {}>,", MaxPnMtx + MaxTexMtx);
+    uniBufAttrs += fmt::format("\n    nrm_mtx: array<mat3x4f, {}>,", MaxPnMtx);
+  }
   std::string fragmentFnPre;
   std::string fragmentFn;
 
@@ -1529,11 +1538,11 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       const u32 lightIdx = tcg.type - GX_TG_BUMP0;
       vtxXfrAttrs += fmt::format(
           "\n    let bump_ldir{0} = normalize(ubuf.lights[{1}].pos - mv_pos);"
-          "\n    let bump_tan{0} = vec4f(in_tangent, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
-          "\n    let bump_bin{0} = vec4f(in_binrm, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
+          "\n    let bump_tan{0} = vec4f(in_tangent, 0.0) * {3};"
+          "\n    let bump_bin{0} = vec4f(in_binrm, 0.0) * {3};"
           "\n    out.tex{0}_uv = tc{2}_proj.xy + vec2f(dot(bump_ldir{0}, bump_tan{0}), dot(bump_ldir{0}, "
           "bump_bin{0}));",
-          i, lightIdx, tcg.embossSrc);
+          i, lightIdx, tcg.embossSrc, info.small ? "ubuf.nrm_mtx" : "ubuf.nrm_mtx[in_pnmtxidx]");
       fragmentFnPre += fmt::format("\n    var tex{0}_uv = in.tex{0}_uv.xy;", i);
       continue;
     }
@@ -1561,7 +1570,11 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
         vtxXfrAttrs += fmt::format("\n    var tc{0}_tmp = tc{0}.xyz;", i);
       } else {
         u32 texMtxIdx = (tcg.mtx) / 3;
-        vtxXfrAttrs += fmt::format("\n    var tc{0}_tmp = tc{0} * ubuf.postex_mtx[{1}];", i, texMtxIdx);
+        if (info.small) {
+          vtxXfrAttrs += fmt::format("\n    var tc{0}_tmp = tc{0} * ubuf.tc_mtx{0};", i);
+        } else {
+          vtxXfrAttrs += fmt::format("\n    var tc{0}_tmp = tc{0} * ubuf.postex_mtx[{1}];", i, texMtxIdx);
+        }
       }
       if (tcg.type == GX_TG_MTX2x4) {
         vtxXfrAttrs += fmt::format("\n    tc{0}_tmp.z = 1.0f;", i);
@@ -2539,6 +2552,27 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
                   uniBufAttrs, texBindings, centroid ? centroid_outputs(vtxOutAttrs) : vtxOutAttrs, vtxInAttrs,
                   vtxXfrAttrs, fragmentFn, fragmentFnPre,
                   vtxXfrAttrsPre, uniformPre, fragmentOutput, fragmentOutputType, fragmentReturn);
+  if (draw_table() && config.lineMode == 0) {
+    // The vertex stage's immediates from the draw's row (draw_table). A draw without a row, at
+    // the buffer's very start, has its immediates set as well and reads the row at 0 all the same.
+    const auto from = shaderSource.find("@vertex\nfn vs_main(");
+    const auto to = shaderSource.find("@fragment\nfn fs_main");
+    std::string vertex = shaderSource.substr(from, to - from);
+    for (size_t at = 0; (at = vertex.find("imm.", at)) != std::string::npos;) {
+      vertex.replace(at, 4, "row.");
+    }
+    constexpr std::string_view head = "vidx: u32\n) -> VertexOutput {"sv;
+    const auto at = vertex.find(head);
+    CHECK(at != std::string::npos, "No vertex shader head to give the draw table to");
+    vertex.replace(at, head.size(), R"(vidx: u32,
+    @builtin(instance_index) at: u32
+) -> VertexOutput {
+    let row = Immediate(abuf[at], abuf[at + 1u], 0u, 0u,
+        vec4u(abuf[at + 4u], abuf[at + 5u], abuf[at + 6u], abuf[at + 7u]),
+        vec4u(abuf[at + 8u], abuf[at + 9u], abuf[at + 10u], abuf[at + 11u]),
+        vec4u(abuf[at + 12u], abuf[at + 13u], abuf[at + 14u], abuf[at + 15u]));)");
+    shaderSource.replace(from, to - from, vertex);
+  }
   if (dstAlphaMode == DstAlphaMode::DualSource) {
     shaderSource.insert(0, "enable dual_source_blending;\n");
   }

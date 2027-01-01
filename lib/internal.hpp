@@ -7,6 +7,8 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -345,6 +347,7 @@ private:
       m_owned = true;
     } else if (size > m_capacity) {
       if (!m_owned) {
+        std::fprintf(stderr, "aurora: one of the frame's fixed buffers is full (%zu of %zu bytes)\n", size, m_capacity);
         abort();
       }
       if (size < m_capacity * 2) {

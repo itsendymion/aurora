@@ -216,6 +216,28 @@ u32 line_texcoord_mask() noexcept {
 }
 } // namespace
 
+// Immediates set between two draws cost a phone's GPU the constants of both stages again: on an
+// Odin 2 Portal 1.2 us a draw, 0.9 ms of a picture by Sailors' Island in traffic.
+bool draw_table() noexcept {
+  static const bool on = [] {
+    const char* env = std::getenv("AURORA_DRAW_TABLE");
+    return env == nullptr || env[0] != '0';
+  }();
+  return on;
+}
+
+// A shader that picks a matrix by an index it is given needs the whole array, and a phone's
+// driver copies all of a uniform block such a shader reads into the chip's constant registers
+// ahead of every draw: with 30 matrices in it, 0.9 us of an Odin 2 Portal's GPU time a draw.
+// A draw without matrix indices in its vertices reads three or four of them.
+bool small_uniforms() noexcept {
+  static const bool on = [] {
+    const char* env = std::getenv("AURORA_SMALL_UNIFORMS");
+    return env == nullptr || env[0] != '0';
+  }();
+  return on;
+}
+
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   ZoneScoped;
 
@@ -238,8 +260,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
-  // 10 position matrices, 10 texture matrices, 10 normal matrices.
-  info.uniformSize += sizeof(Mat3x4<float>) * 30;
 
   for (int i = 0; i < config.tevStageCount; ++i) {
     const auto& stage = config.tevStages[i];
@@ -363,6 +383,25 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     info.uniformSize += MaxIndTexMtxs * sizeof(Mat2x4<float>);
   }
   info.uniformSize += info.sampledTextures.count() * sizeof(Vec4<float>);
+  info.texMtx.fill(0xFF);
+  info.small = small_uniforms() && config.lineMode == 0 && config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE;
+  for (int i = 0; i < 8; ++i) {
+    info.small = info.small && config.attrs[GX_VA_TEX0MTXIDX + i].attrType == GX_NONE;
+  }
+  if (info.small) {
+    info.uniformSize += sizeof(Mat3x4<float>) * 2;
+    for (int i = 0; i < info.sampledTexCoords.size() && i < 8; ++i) {
+      const auto& tcg = config.tcgs[i];
+      if (info.sampledTexCoords.test(i) && (tcg.type == GX_TG_MTX2x4 || tcg.type == GX_TG_MTX3x4) &&
+          tcg.mtx != GX_IDENTITY) {
+        info.texMtx[i] = static_cast<u8>(tcg.mtx / 3);
+        info.uniformSize += sizeof(Mat3x4<float>);
+      }
+    }
+  } else {
+    // 10 position matrices, 10 texture matrices, 10 normal matrices.
+    info.uniformSize += sizeof(Mat3x4<float>) * 30;
+  }
   info.uniformSize = gfx::align_uniform(info.uniformSize);
   if (info.uniformSize > MaxUniformSize) {
     Log.fatal("Uniform size exceeds maximum: {} > {}", info.uniformSize, MaxUniformSize);
@@ -398,16 +437,27 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
   buf.append(proj);
 
-  for (int i = 0; i < MaxPnMtx; i++) {
-    buf.append(g_gxState.pnMtx[i].pos);
-  }
-
-  for (int i = 0; i < MaxTexMtx; i++) {
-    buf.append(g_gxState.texMtxs[i]);
-  }
-
-  for (int i = 0; i < MaxPnMtx; i++) {
-    buf.append(g_gxState.pnMtx[i].nrm);
+  if (info.small) {
+    const u32 at = std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1);
+    buf.append(g_gxState.pnMtx[at].pos);
+    buf.append(g_gxState.pnMtx[at].nrm);
+    for (const u8 which : info.texMtx) {
+      if (which < MaxPnMtx) {
+        buf.append(g_gxState.pnMtx[which].pos);
+      } else if (which != 0xFF) {
+        buf.append(g_gxState.texMtxs[which - MaxPnMtx]);
+      }
+    }
+  } else {
+    for (int i = 0; i < MaxPnMtx; i++) {
+      buf.append(g_gxState.pnMtx[i].pos);
+    }
+    for (int i = 0; i < MaxTexMtx; i++) {
+      buf.append(g_gxState.texMtxs[i]);
+    }
+    for (int i = 0; i < MaxPnMtx; i++) {
+      buf.append(g_gxState.pnMtx[i].nrm);
+    }
   }
 
   for (int i = 0; i < info.loadsTevReg.size(); ++i) {

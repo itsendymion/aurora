@@ -172,6 +172,9 @@ struct DrawCache {
   // off_screen.
   Mat4x4<float> uniformProj{};
   std::array<Mat3x4<float>, MaxPnMtx> uniformPos{};
+  std::array<Mat3x4<float>, MaxPnMtx> uniformNrm{};
+  // The position matrix a small uniform was built for (ShaderInfo::small).
+  u32 uniformPnMtx = 0;
   // Set when a draw left out by off_screen moved the cache past the last draw command: the
   // next draw does not merge onto that command.
   bool ahead = false;
@@ -815,9 +818,22 @@ static DrawImmediateData resolve_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtx
     cache.uniformProj = state.proj;
     for (u32 i = 0; i < MaxPnMtx; ++i) {
       cache.uniformPos[i] = state.pnMtx[i].pos;
+      cache.uniformNrm[i] = state.pnMtx[i].nrm;
     }
+    cache.uniformPnMtx = state.currentPnMtx;
     replay::after_uniform();
     state.dirty &= ~DirtyUniform;
+  } else if (cache.shaderInfo.small && cache.uniformPnMtx != state.currentPnMtx) {
+    // The same uniform with another of its matrices. Not a build of its own to a replay, which
+    // pairs the draws of two ticks by where their uniforms were built: the matrices are those
+    // of the last build, which a replay may have moved.
+    const u32 at = std::min<u32>(state.currentPnMtx, MaxPnMtx - 1);
+    std::memcpy(sUniformBytes.data() + SmallUniformMtxOffset, &cache.uniformPos[at], sizeof(Mat3x4<float>));
+    std::memcpy(sUniformBytes.data() + SmallUniformMtxOffset + sizeof(Mat3x4<float>), &cache.uniformNrm[at],
+                sizeof(Mat3x4<float>));
+    cache.uniformPnMtx = state.currentPnMtx;
+    cache.uniformPending = true;
+    cache.uniformRange = {};
   }
   if (cache.config.shaderConfig.fogRangeEnabled) {
     const auto key = fog_range_lut_key();
@@ -881,6 +897,10 @@ static void emit_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, DrawImmed
     }
     trace_hash::note_unread_scales(cache.pipelineRef, reads ? ~0u : trace_hash::g_scalesAt);
   }
+  u32 tableRow = 0;
+  if (draw_table() && cache.lineMode == 0) {
+    tableRow = gfx::push_storage(reinterpret_cast<const u8*>(&immediates), sizeof(immediates)).offset / sizeof(u32);
+  }
   gfx::push_draw_command(DrawData{
       .pipeline = cache.pipelineRef,
       .bindGroups = cache.bindGroups,
@@ -891,6 +911,7 @@ static void emit_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, DrawImmed
       .vtxCount = vtxCount,
       .indexCount = numIndices,
       .instanceCount = instanceCount,
+      .tableRow = tableRow,
       .dstAlpha = state.dstAlpha,
       .writesDepth = cache.config.depthCompare && cache.config.depthUpdate,
   });

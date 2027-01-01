@@ -59,13 +59,31 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
   return pipeline;
 }
 
+// The immediates the last table draw of the pass left (draw_table).
+static DrawImmediateData s_shared{};
+static bool s_sharedKnown = false;
+
+void forget_immediates() noexcept { s_sharedKnown = false; }
+
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   gfx::CompiledPipeline pipeline;
   if (!gfx::get_pipeline(data.pipeline, pipeline)) {
     return;
   }
   const auto& resources = gfx::detail::resources();
-  pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+  if (data.tableRow != 0) {
+    // The vertex shader reads the draw's row. The two the fragment shader reads are immediates,
+    // which seldom change.
+    const DrawImmediateData shared{.fogRangeBase = data.immediateData.fogRangeBase, .fade = data.immediateData.fade};
+    if (!s_sharedKnown || s_shared.fogRangeBase != shared.fogRangeBase || s_shared.fade != shared.fade) {
+      pass.SetImmediates(0, &shared, sizeof(shared));
+      s_shared = shared;
+      s_sharedKnown = true;
+    }
+  } else {
+    pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+    s_sharedKnown = false;
+  }
   const std::array offsets{data.uniformRange.offset};
   // A bind group set that repeats the pass's last is skipped (gfx::uniform_bind_repeats):
   // in Dawn each texture bind group set tracks every texture's usage again.
@@ -105,9 +123,9 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   const auto draw = [&] {
     gfx::note_gx_draw(uint64_t(data.indexCount != 0 ? data.indexCount : data.vtxCount) * instances);
     if (data.indexCount == 0) {
-      pass.Draw(data.vtxCount, instances);
+      pass.Draw(data.vtxCount, instances, 0, data.tableRow);
     } else {
-      pass.DrawIndexed(data.indexCount, instances, firstIndex);
+      pass.DrawIndexed(data.indexCount, instances, firstIndex, 0, data.tableRow);
     }
   };
   if (pipeline.prepass) {

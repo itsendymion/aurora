@@ -563,7 +563,20 @@ struct ShaderInfo {
   bool usesFog : 1 = false;
   bool lightingEnabled : 1 = false;
   u8 lineMode : 2 = 0;
+  // The uniform carries only the matrices this draw reads (small_uniforms): the current position
+  // and normal matrix, then one for each texture coordinate with an entry in texMtx, which is
+  // its place among the position and texture matrices (0xFF none).
+  bool small : 1 = false;
+  std::array<u8, 8> texMtx{};
 };
+// Where a small uniform has its position and normal matrix: after the viewport sizes and proj.
+constexpr u32 SmallUniformMtxOffset = 2 * sizeof(Vec2<float>) + sizeof(Mat4x4<float>);
+// A draw's numbers come from a row of the frame's storage buffer, which its vertex shader finds
+// by the instance index, in place of immediates (not for the instanced lines and points).
+// AURORA_DRAW_TABLE=0 sets them as immediates, as before.
+bool draw_table() noexcept;
+// AURORA_SMALL_UNIFORMS=0 gives every uniform all 30 matrices, as before.
+bool small_uniforms() noexcept;
 struct BindGroupRanges {
   std::array<gfx::Range, MaxIndexAttr> vaRanges{};
 };

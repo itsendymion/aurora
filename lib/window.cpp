@@ -330,6 +330,8 @@ const AuroraEvent* poll_events() {
       break;
     }
   }
+  // The surface can come back with no event left to read (Android's UI thread says so, set_surface_ready).
+  sync_paused();
   input::reconcile();
   input::sdl::update_cursor();
   g_events.push_back(AuroraEvent{
@@ -563,9 +565,15 @@ bool wait_and_lock_surface(std::optional<SurfaceLock>& lock) noexcept {
   }
 }
 
+// Called on Android's UI thread. SDL has queued the window's resize, restore and focus events by the time the surface is
+// ready, so a game thread that read them all before then waits in poll_events (SDL_WaitEvent) with nothing to wake it
+// but a touch or a button: the picture stayed frozen after leaving the app and coming back. This event wakes it.
 void set_surface_ready(bool ready) noexcept {
   g_surfaceReady.store(ready, std::memory_order_release);
   time::internal::set_pause_reason(time::internal::PauseReason::Surface, !ready);
+  if (ready && g_sdlCustomEventsStart != 0) {
+    push_custom_event(CustomEvent::SurfaceReady);
+  }
 }
 
 SurfaceLock::SurfaceLock() noexcept {

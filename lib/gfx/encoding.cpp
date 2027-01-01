@@ -569,6 +569,7 @@ bool texture_bind_repeats(BindGroupRef group) {
 }
 
 void forget_bind_groups() {
+  gx::forget_immediates();
   g_uniformGroup = nullptr;
   g_uniformOffset = 0;
   g_textureGroup = 0;

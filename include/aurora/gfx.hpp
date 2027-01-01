@@ -137,7 +137,8 @@ bool push_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSi
 
 /// Append transient data to the shared per-frame streaming buffers. Returned
 /// ranges are valid for the current frame only. Returns an empty Range (with a
-/// warning) outside an active recording frame.
+/// warning) outside an active recording frame. Uniform ranges may be bound at their
+/// offset; storage ranges are 16-byte aligned only, for reading by index.
 Range push_verts(const uint8_t* data, size_t length, size_t alignment);
 Range push_indices(const uint8_t* data, size_t length, size_t alignment);
 Range push_uniform(const uint8_t* data, size_t length);
